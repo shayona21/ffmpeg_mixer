@@ -1,4 +1,4 @@
-"""AD Mixer web app: upload episode video + AD audio, track progress, download the mix."""
+"""AD Mixer web app: upload original episode audio + AD audio, track progress, download the mix."""
 
 import json
 import os
@@ -60,7 +60,7 @@ def _safe_name(filename):
     return stem or "episode"
 
 
-def _run_job(job_dir, video_path, ad_path, basename):
+def _run_job(job_dir, orig_path, ad_path, basename):
     status = {"state": "queued", "stage": "Waiting for a free slot", "progress": 0,
               "log": [], "report": None, "error": None, "started": time.time()}
     _write_status(job_dir, status)
@@ -76,7 +76,7 @@ def _run_job(job_dir, video_path, ad_path, basename):
     with _job_slots:
         try:
             status["state"] = "running"
-            report = mixer.run(job_dir, video_path, ad_path, basename, on_progress, log)
+            report = mixer.run(job_dir, orig_path, ad_path, basename, on_progress, log)
             status.update(state="done", stage="Done", progress=100, report=report)
         except mixer.MixError as e:
             status.update(state="error", error=str(e))
@@ -96,21 +96,20 @@ def _run_job(job_dir, video_path, ad_path, basename):
 @app.route("/")
 def index():
     return render_template("index.html",
-                           video_ext=",".join(sorted(config.ALLOWED_VIDEO_EXT)),
                            audio_ext=",".join(sorted(config.ALLOWED_AUDIO_EXT)))
 
 
 @app.route("/api/jobs", methods=["POST"])
 def create_job():
-    video = request.files.get("video")
+    original = request.files.get("original")
     ad = request.files.get("ad")
-    if not video or not video.filename or not ad or not ad.filename:
-        return jsonify(error="Please upload both the episode video and the AD audio file."), 400
+    if not original or not original.filename or not ad or not ad.filename:
+        return jsonify(error="Please upload both the original episode audio and the AD audio file."), 400
 
-    v_ext = os.path.splitext(video.filename)[1].lower()
+    o_ext = os.path.splitext(original.filename)[1].lower()
     a_ext = os.path.splitext(ad.filename)[1].lower()
-    if v_ext not in config.ALLOWED_VIDEO_EXT:
-        return jsonify(error=f"Unsupported video type '{v_ext}'."), 400
+    if o_ext not in config.ALLOWED_AUDIO_EXT:
+        return jsonify(error=f"Unsupported episode audio type '{o_ext}'."), 400
     if a_ext not in config.ALLOWED_AUDIO_EXT:
         return jsonify(error=f"Unsupported AD audio type '{a_ext}'."), 400
 
@@ -119,15 +118,15 @@ def create_job():
     job_dir = os.path.join(config.JOBS_DIR, job_id)
     in_dir = os.path.join(job_dir, "input")
     os.makedirs(in_dir)
-    video_path = os.path.join(in_dir, "episode" + v_ext)
+    orig_path = os.path.join(in_dir, "episode" + o_ext)
     ad_path = os.path.join(in_dir, "ad" + a_ext)
-    video.save(video_path)
+    original.save(orig_path)
     ad.save(ad_path)
 
-    basename = _safe_name(video.filename)
+    basename = _safe_name(original.filename)
     _write_status(job_dir, {"state": "queued", "stage": "Queued", "progress": 0,
                             "log": [], "report": None, "error": None})
-    threading.Thread(target=_run_job, args=(job_dir, video_path, ad_path, basename),
+    threading.Thread(target=_run_job, args=(job_dir, orig_path, ad_path, basename),
                      daemon=True).start()
     return jsonify(job_id=job_id)
 

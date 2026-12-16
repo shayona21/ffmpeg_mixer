@@ -57,7 +57,7 @@
 <body>
 <header>
   <div class="logo-slot">
-    <img src="{{ url_for('static', filename='zibanka_logo.png') }}" alt="Zibanka"
+    <img src="{{ url_for('static', filename='zibanka_logo.jpeg') }}" alt="Zibanka"
          onerror="this.parentNode.innerHTML='<div class=&quot;logo-placeholder&quot;>Logo</div>'">
   </div>
   <h1>AD Mixer</h1>
@@ -68,15 +68,15 @@
   <section id="upload" class="card">
     <p class="sub">Mixes the audio description into the episode audio, ducking the original while AD plays,
       and normalises loudness to match the original episode.</p>
-    <label class="drop" id="drop-video">
-      <input type="file" id="video" accept="{{ video_ext }}">
-      <div class="label">1. Episode video</div>
-      <div class="file">Click or drop the original episode video</div>
+    <label class="drop" id="drop-original">
+      <input type="file" id="original" accept="{{ audio_ext }}">
+      <div class="label">1. Original episode audio</div>
+      <div class="file">Click or drop the original episode audio (stereo)</div>
     </label>
     <label class="drop" id="drop-ad">
       <input type="file" id="ad" accept="{{ audio_ext }}">
       <div class="label">2. AD audio</div>
-      <div class="file">Click or drop the final AD track (aligned to the video)</div>
+      <div class="file">Click or drop the final AD track (aligned to the episode)</div>
     </label>
     <div class="row">
       <span></span>
@@ -111,7 +111,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const files = { video: null, ad: null };
+const files = { original: null, ad: null };
 let pollTimer = null;
 
 function bindDrop(dropId, inputId, key) {
@@ -120,14 +120,14 @@ function bindDrop(dropId, inputId, key) {
     files[key] = f;
     drop.classList.toggle('has-file', !!f);
     drop.querySelector('.file').textContent = f ? `${f.name} · ${(f.size / 1048576).toFixed(1)} MB` : '';
-    $('start').disabled = !(files.video && files.ad);
+    $('start').disabled = !(files.original && files.ad);
   };
   input.addEventListener('change', () => set(input.files[0] || null));
   ['dragenter', 'dragover'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('drag'); }));
   ['dragleave', 'drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('drag'); }));
   drop.addEventListener('drop', ev => { if (ev.dataTransfer.files[0]) set(ev.dataTransfer.files[0]); });
 }
-bindDrop('drop-video', 'video', 'video');
+bindDrop('drop-original', 'original', 'original');
 bindDrop('drop-ad', 'ad', 'ad');
 
 function show(section) {
@@ -148,7 +148,7 @@ function fail(msg) {
 $('start').addEventListener('click', () => {
   $('upload-error').classList.add('hidden');
   const fd = new FormData();
-  fd.append('video', files.video);
+  fd.append('original', files.original);
   fd.append('ad', files.ad);
   show('progress');
   setProgress('Uploading files', 0);
@@ -188,6 +188,7 @@ function renderDone(jobId, s) {
     `<b>${r.sample_rate} Hz</b>, ${r.bit_depth}-bit WAV · ${fmtTime(r.duration_s)}<br>` +
     `Loudness: original <b>${r.original_lufs} LUFS</b> → final <b>${r.final_lufs} LUFS</b> ` +
     `(true peak ${r.final_true_peak} dBTP)<br>` +
+    `AD level: ${r.ad_original_lufs} LUFS, adjusted <b>${r.ad_gain_db > 0 ? '+' : ''}${r.ad_gain_db} dB</b> to match the episode<br>` +
     `AD segments: <b>${r.ad_segments}</b> · ducks: <b>${r.ducks}</b> (${r.ducked_seconds} s ducked)`;
   $('warnings').innerHTML = (r.warnings || []).map(w => `<div class="warn">${escapeHtml(w)}</div>`).join('');
   $('log').textContent = (s.log || []).join('\n');
@@ -202,11 +203,11 @@ function escapeHtml(t) { const d = document.createElement('div'); d.textContent 
 
 function resetUI() {
   clearInterval(pollTimer);
-  files.video = files.ad = null;
-  $('video').value = ''; $('ad').value = '';
+  files.original = files.ad = null;
+  $('original').value = ''; $('ad').value = '';
   document.querySelectorAll('.drop').forEach(d => d.classList.remove('has-file'));
-  $('drop-video').querySelector('.file').textContent = 'Click or drop the original episode video';
-  $('drop-ad').querySelector('.file').textContent = 'Click or drop the final AD track (aligned to the video)';
+  $('drop-original').querySelector('.file').textContent = 'Click or drop the original episode audio (stereo)';
+  $('drop-ad').querySelector('.file').textContent = 'Click or drop the final AD track (aligned to the episode)';
   $('start').disabled = true;
   $('job-error').classList.add('hidden');
   $('retry-row').classList.add('hidden');

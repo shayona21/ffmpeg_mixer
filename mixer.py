@@ -1,14 +1,16 @@
 """
 AD mixing pipeline (FFmpeg only).
 
-probe -> extract original -> measure original loudness -> conform AD
+probe -> decode original -> measure original loudness
+-> AD: resample, declick, pad -> measure AD loudness -> match AD level to original
 -> detect AD speech -> build duck envelope -> duck + mix
--> measure mix -> loudness normalise -> split L / R -> zip
+-> measure mix -> final loudness trim -> split L / R -> zip
 """
 
 import json
 import os
 import zipfile
+from array import array
 
 import config
 import envelope
@@ -18,15 +20,16 @@ from ffmpeg_utils import (FFmpegError, ffprobe_audio, measure_loudness,
 # (key, label, weight in overall progress)
 STAGES = [
     ("probe",     "Checking files",                 2),
-    ("extract",   "Extracting episode audio",      10),
+    ("extract",   "Reading episode audio",          8),
     ("measure_o", "Measuring episode loudness",    12),
-    ("conform",   "Preparing AD track",             6),
-    ("detect",    "Finding AD speech",              6),
+    ("conform",   "Cleaning AD track (declick)",   14),
+    ("measure_a", "Matching AD level",              8),
+    ("detect",    "Finding AD speech",              5),
     ("envelope",  "Building duck envelope",         2),
-    ("mix",       "Ducking and mixing",            14),
-    ("measure_m", "Measuring mix loudness",        12),
-    ("normalise", "Normalising loudness",          28),
-    ("split",     "Writing Left / Right files",     6),
+    ("mix",       "Ducking and mixing",            12),
+    ("measure_m", "Measuring mix loudness",        10),
+    ("normalise", "Final loudness trim",           20),
+    ("split",     "Writing Left / Right files",     5),
     ("package",   "Packaging downloads",            2),
 ]
 _TOTAL = sum(w for _, _, w in STAGES)
@@ -63,7 +66,14 @@ class Progress:
             self.cur_done = True
 
 
-def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
+def _declick_filter():
+    if not config.DECLICK_ENABLED:
+        return "anull"
+    return (f"adeclick=w={config.DECLICK_WINDOW_MS}:o={config.DECLICK_OVERLAP_PCT}"
+            f":a={config.DECLICK_AR_ORDER}:t={config.DECLICK_THRESHOLD}:b={config.DECLICK_BURST}")
+
+
+def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
     """Run the full mix. Returns a report dict with output file names."""
     work = os.path.join(job_dir, "work")
     out = os.path.join(job_dir, "output")
@@ -75,9 +85,9 @@ def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
     # 1. Probe + validate -------------------------------------------------
     cb = prog.stage("probe")
     try:
-        v = ffprobe_audio(video_path, config.VIDEO_AUDIO_STREAM_INDEX)
+        v = ffprobe_audio(orig_path, 0)
     except FFmpegError as e:
-        raise MixError(f"Could not read audio from the video: {e}")
+        raise MixError(f"Could not read the original episode audio file: {e}")
     try:
         a = ffprobe_audio(ad_path, 0)
     except FFmpegError as e:
@@ -92,18 +102,15 @@ def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
     if a["duration"] > dur + config.AD_LONGER_TOLERANCE_S:
         raise MixError(f"AD audio ({a['duration']:.1f} s) is longer than the episode "
                        f"({dur:.1f} s). Check that the right files were uploaded.")
-    if a["duration"] < dur - 1.0:
-        w = (f"AD audio is {dur - a['duration']:.1f} s shorter than the episode; "
-             f"padded with silence at the end.")
-        warnings.append(w)
-        log(w)
+    if a["duration"] < dur:
+        log(f"AD is {dur - a['duration']:.1f} s shorter than the episode; padding with silence at the end.")
     cb(1.0)
 
-    # 2. Extract original audio (float, native sample rate) ----------------
+    # 2. Decode original audio (float, native sample rate) -----------------
     cb = prog.stage("extract")
     orig_wav = os.path.join(work, "original.wav")
-    run_ffmpeg(["-i", video_path, "-map", f"0:a:{config.VIDEO_AUDIO_STREAM_INDEX}",
-                "-vn", "-c:a", "pcm_f32le", orig_wav], dur, cb)
+    run_ffmpeg(["-i", orig_path, "-map", "0:a:0", "-vn",
+                "-c:a", "pcm_f32le", orig_wav], dur, cb)
 
     # 3. Measure original loudness -> target ------------------------------
     cb = prog.stage("measure_o")
@@ -119,7 +126,7 @@ def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
     target_i = max(-70.0, min(-5.0, target_i))
     log(f"Loudness target: {target_i:.1f} LUFS ({'probed' if config.LOUDNESS_TARGET == 'probe' else 'fixed'})")
 
-    # 4. Conform AD: resample, centre in stereo, pad/trim to episode length -
+    # 4. Clean AD: resample, remove clicks, centre in stereo, pad to episode length
     cb = prog.stage("conform")
     ad_wav = os.path.join(work, "ad.wav")
     if a["channels"] == 1:
@@ -129,11 +136,27 @@ def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
     else:
         chan = "pan=stereo|c0=FL|c1=FR"
         warnings.append(f"AD file has {a['channels']} channels; only front L/R were used.")
+    # Declick runs before the mono->stereo pan (half the work) and before padding.
     run_ffmpeg(["-i", ad_path, "-map", "0:a:0",
-                "-af", f"aresample={sr},{chan},apad",
+                "-af", f"aresample={sr},{_declick_filter()},{chan},apad",
                 "-t", f"{dur:.6f}", "-c:a", "pcm_f32le", ad_wav], dur, cb)
+    if config.DECLICK_ENABLED:
+        log(f"AD declicked (adeclick threshold {config.DECLICK_THRESHOLD})")
 
-    # 5. Detect AD speech --------------------------------------------------
+    # 5. Match AD level to the original BEFORE mixing ----------------------
+    # Integrated loudness gates out silence, so this measures the AD speech.
+    cb = prog.stage("measure_a")
+    ad_loud = measure_loudness(ad_wav, dur, cb)
+    if ad_loud["input_i"] < -69:
+        ad_gain_db = 0.0
+        warnings.append("AD track appears to be silent; its level was not adjusted.")
+    else:
+        ad_target = orig_loud["input_i"] + config.AD_LOUDNESS_OFFSET_LU
+        ad_gain_db = ad_target - ad_loud["input_i"]
+        log(f"AD loudness {ad_loud['input_i']:.1f} LUFS -> {ad_target:.1f} LUFS "
+            f"(gain {ad_gain_db:+.1f} dB)")
+
+    # 6. Detect AD speech --------------------------------------------------
     cb = prog.stage("detect")
     silences = detect_silences(ad_wav, dur, config.VAD_THRESHOLD_DB,
                                config.VAD_MIN_SILENCE_MS / 1000.0, cb)
@@ -142,7 +165,7 @@ def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
     if not speech:
         warnings.append("No AD speech was detected; the episode audio was not ducked.")
 
-    # 6. Build envelope ----------------------------------------------------
+    # 7. Build envelope ----------------------------------------------------
     cb = prog.stage("envelope")
     ducks = envelope.build_ducks(
         speech, dur,
@@ -153,23 +176,31 @@ def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
                                    config.ENVELOPE_RATE_HZ, config.RAMP_CURVE)
     env_path = os.path.join(work, "envelope.f32")
     envelope.write_f32le(env, env_path)
+    gate = (envelope.render_gate(speech, dur, config.AD_GATE_PAD_MS / 1000.0,
+                                 config.AD_GATE_FADE_MS / 1000.0, config.ENVELOPE_RATE_HZ)
+            if config.AD_GATE_ENABLED else array("f", [1.0]) * len(env))
+    gate_path = os.path.join(work, "gate.f32")
+    envelope.write_f32le(gate, gate_path)
     ducked_s = sum(d.up_end - d.down_start for d in ducks)
     log(f"Ducks after merging: {len(ducks)} ({ducked_s:.1f} s of episode affected)")
     with open(os.path.join(work, "ducks.json"), "w") as f:
         json.dump([d.__dict__ for d in ducks], f, indent=1)
     cb(1.0)
 
-    # 7. Duck + mix ----------------------------------------------------------
+    # 8. Duck + mix ----------------------------------------------------------
     cb = prog.stage("mix")
     mixed_wav = os.path.join(work, "mixed.wav")
     graph = (
         f"[2:a]aresample={sr},pan=stereo|c0=c0|c1=c0,apad[env];"
         f"[0:a][env]amultiply[duck];"
-        f"[1:a]volume={config.AD_GAIN_DB}dB[ad];"
+        f"[3:a]aresample={sr},pan=stereo|c0=c0|c1=c0,apad[gate];"
+        f"[1:a]volume={ad_gain_db:.4f}dB[adv];"
+        f"[adv][gate]amultiply[ad];"
         f"[duck][ad]amerge=inputs=2,pan=stereo|c0=c0+c2|c1=c1+c3[out]"
     )
     run_ffmpeg(["-i", orig_wav, "-i", ad_wav,
                 "-f", "f32le", "-ar", str(config.ENVELOPE_RATE_HZ), "-ac", "1", "-i", env_path,
+                "-f", "f32le", "-ar", str(config.ENVELOPE_RATE_HZ), "-ac", "1", "-i", gate_path,
                 "-filter_complex", graph, "-map", "[out]",
                 "-t", f"{dur:.6f}", "-c:a", "pcm_f32le", mixed_wav], dur, cb)
 
@@ -233,6 +264,8 @@ def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
         "final_lufs": round(final["input_i"], 1),
         "final_true_peak": round(final["input_tp"], 1),
         "normalization_type": norm_type,
+        "ad_original_lufs": round(ad_loud["input_i"], 1),
+        "ad_gain_db": round(ad_gain_db, 1),
         "ad_segments": len(speech),
         "ducks": len(ducks),
         "ducked_seconds": round(ducked_s, 1),
@@ -240,7 +273,9 @@ def run(job_dir, video_path, ad_path, out_basename, on_progress, log):
             "duck_depth_db": config.DUCK_DEPTH_DB, "attack_ms": config.ATTACK_MS,
             "release_ms": config.RELEASE_MS, "pre_roll_ms": config.PRE_ROLL_MS,
             "post_roll_ms": config.POST_ROLL_MS, "merge_gap_ms": config.MERGE_GAP_MS,
-            "ad_gain_db": config.AD_GAIN_DB, "true_peak_db": config.TRUE_PEAK_DB,
+            "ad_loudness_offset_lu": config.AD_LOUDNESS_OFFSET_LU,
+            "declick": _declick_filter(), "ad_gate": config.AD_GATE_ENABLED,
+            "true_peak_db": config.TRUE_PEAK_DB,
         },
         "warnings": warnings,
         "files": {"stereo": stereo_name, "left": left_name, "right": right_name},

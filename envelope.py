@@ -88,6 +88,39 @@ def render_envelope(ducks, duration, depth_db, rate_hz, curve="cosine"):
     return env
 
 
+def render_gate(speech, duration, pad_s, fade_s, rate_hz):
+    """
+    AD gate: 1.0 inside (padded) speech, 0.0 elsewhere, with raised-cosine
+    fades. Silences the AD between lines, removing clicks that sit in
+    digital silence (where adeclick has no signal to model).
+    """
+    n = int(math.ceil(duration * rate_hz)) + 1
+    gate = array("f", [0.0]) * n
+    f = max(1, int(round(fade_s * rate_hz)))
+
+    # Union of padded intervals, so fades never cut into neighbouring speech.
+    padded = []
+    for s, e in sorted(speech):
+        s, e = max(0.0, s - pad_s), min(duration, e + pad_s)
+        if padded and s <= padded[-1][1]:
+            padded[-1][1] = max(padded[-1][1], e)
+        else:
+            padded.append([s, e])
+
+    for s, e in padded:
+        a = max(0, min(n, int(round(s * rate_hz))))
+        b = max(0, min(n, int(round(e * rate_hz))))
+        if b <= a:
+            continue
+        gate[a:b] = array("f", [1.0]) * (b - a)
+        k_max = min(f, (b - a) // 2)
+        for k in range(k_max):
+            g = _shape((k + 1) / (k_max + 1), "cosine")
+            gate[a + k] = g
+            gate[b - 1 - k] = g
+    return gate
+
+
 def write_f32le(env, path):
     """Write the envelope as raw little-endian float32 for FFmpeg (-f f32le)."""
     out = array("f", env)
