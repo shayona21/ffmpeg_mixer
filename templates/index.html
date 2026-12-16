@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AD Mixer · Zibanka</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #6b7385;
+    --border: #e3e6ec; --accent: #3b5bdb; --accent-soft: #edf1ff;
+    --ok: #2f9e44; --err: #c92a2a; --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px;
+           background: var(--card); border-bottom: 1px solid var(--border); }
+  .logo-slot { width: 140px; height: 40px; display: flex; align-items: center; }
+  .logo-slot img { max-height: 40px; max-width: 140px; }
+  .logo-placeholder { width: 140px; height: 40px; border: 1px dashed var(--border);
+                      border-radius: 6px; display: flex; align-items: center; justify-content: center;
+                      color: var(--muted); font-size: 12px; }
+  header h1 { font-size: 18px; font-weight: 600; margin: 0; }
+  main { max-width: 680px; margin: 40px auto; padding: 0 20px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+          padding: 24px; }
+  .sub { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
+  .drop { display: block; border: 1.5px dashed var(--border); border-radius: var(--radius);
+          padding: 18px; margin-bottom: 14px; cursor: pointer; transition: border-color .15s, background .15s; }
+  .drop:hover, .drop.drag { border-color: var(--accent); background: var(--accent-soft); }
+  .drop input { display: none; }
+  .drop .label { font-weight: 600; font-size: 14px; }
+  .drop .file { color: var(--muted); font-size: 13px; margin-top: 4px; word-break: break-all; }
+  .drop.has-file .file { color: var(--text); }
+  button, .btn { appearance: none; border: 0; border-radius: 8px; padding: 11px 18px; font-size: 14px;
+                 font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; }
+  .primary { background: var(--accent); color: #fff; }
+  .primary:disabled { opacity: .45; cursor: not-allowed; }
+  .secondary { background: var(--accent-soft); color: var(--accent); }
+  .bar { height: 10px; background: #eceef3; border-radius: 6px; overflow: hidden; margin: 14px 0 8px; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .4s; }
+  .stage { display: flex; justify-content: space-between; font-size: 14px; }
+  .stage .pct { color: var(--muted); }
+  .error { color: var(--err); font-size: 14px; margin-top: 12px; }
+  .done-title { color: var(--ok); font-weight: 600; margin: 0 0 14px; }
+  .downloads { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+  .summary { font-size: 13px; color: var(--muted); line-height: 1.7; }
+  .summary b { color: var(--text); font-weight: 600; }
+  .warn { background: #fff8e6; border: 1px solid #f5d48a; color: #7a5300; border-radius: 8px;
+          padding: 10px 12px; font-size: 13px; margin-top: 12px; }
+  details { margin-top: 16px; font-size: 12px; color: var(--muted); }
+  details pre { white-space: pre-wrap; background: #f3f4f7; padding: 10px; border-radius: 6px; }
+  .hidden { display: none; }
+  .row { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo-slot">
+    <img src="{{ url_for('static', filename='zibanka_logo.png') }}" alt="Zibanka"
+         onerror="this.parentNode.innerHTML='<div class=&quot;logo-placeholder&quot;>Logo</div>'">
+  </div>
+  <h1>AD Mixer</h1>
+</header>
+
+<main>
+  <!-- Upload -->
+  <section id="upload" class="card">
+    <p class="sub">Mixes the audio description into the episode audio, ducking the original while AD plays,
+      and normalises loudness to match the original episode.</p>
+    <label class="drop" id="drop-video">
+      <input type="file" id="video" accept="{{ video_ext }}">
+      <div class="label">1. Episode video</div>
+      <div class="file">Click or drop the original episode video</div>
+    </label>
+    <label class="drop" id="drop-ad">
+      <input type="file" id="ad" accept="{{ audio_ext }}">
+      <div class="label">2. AD audio</div>
+      <div class="file">Click or drop the final AD track (aligned to the video)</div>
+    </label>
+    <div class="row">
+      <span></span>
+      <button class="primary" id="start" disabled>Start mixing</button>
+    </div>
+    <div class="error hidden" id="upload-error"></div>
+  </section>
+
+  <!-- Progress -->
+  <section id="progress" class="card hidden">
+    <div class="stage"><span id="stage">Uploading</span><span class="pct" id="pct">0%</span></div>
+    <div class="bar"><div id="bar"></div></div>
+    <div class="error hidden" id="job-error"></div>
+    <div class="row hidden" id="retry-row"><span></span><button class="secondary" onclick="resetUI()">Start over</button></div>
+  </section>
+
+  <!-- Done -->
+  <section id="done" class="card hidden">
+    <p class="done-title">Mix complete</p>
+    <div class="downloads">
+      <a class="btn primary" id="dl-stereo">Stereo mix</a>
+      <a class="btn secondary" id="dl-left">Left (mono)</a>
+      <a class="btn secondary" id="dl-right">Right (mono)</a>
+      <a class="btn secondary" id="dl-zip">All files (.zip)</a>
+    </div>
+    <div class="summary" id="summary"></div>
+    <div id="warnings"></div>
+    <details><summary>Processing log</summary><pre id="log"></pre></details>
+    <div class="row"><span></span><button class="secondary" onclick="resetUI()">Mix another episode</button></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const files = { video: null, ad: null };
+let pollTimer = null;
+
+function bindDrop(dropId, inputId, key) {
+  const drop = $(dropId), input = $(inputId);
+  const set = f => {
+    files[key] = f;
+    drop.classList.toggle('has-file', !!f);
+    drop.querySelector('.file').textContent = f ? `${f.name} · ${(f.size / 1048576).toFixed(1)} MB` : '';
+    $('start').disabled = !(files.video && files.ad);
+  };
+  input.addEventListener('change', () => set(input.files[0] || null));
+  ['dragenter', 'dragover'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('drag'); }));
+  drop.addEventListener('drop', ev => { if (ev.dataTransfer.files[0]) set(ev.dataTransfer.files[0]); });
+}
+bindDrop('drop-video', 'video', 'video');
+bindDrop('drop-ad', 'ad', 'ad');
+
+function show(section) {
+  ['upload', 'progress', 'done'].forEach(s => $(s).classList.toggle('hidden', s !== section));
+}
+function setProgress(stage, pct) {
+  $('stage').textContent = stage;
+  $('pct').textContent = `${Math.round(pct)}%`;
+  $('bar').style.width = `${pct}%`;
+}
+function fail(msg) {
+  $('job-error').textContent = msg;
+  $('job-error').classList.remove('hidden');
+  $('retry-row').classList.remove('hidden');
+  clearInterval(pollTimer);
+}
+
+$('start').addEventListener('click', () => {
+  $('upload-error').classList.add('hidden');
+  const fd = new FormData();
+  fd.append('video', files.video);
+  fd.append('ad', files.ad);
+  show('progress');
+  setProgress('Uploading files', 0);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/jobs');
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable) setProgress('Uploading files', (e.loaded / e.total) * 100);
+  };
+  xhr.onload = () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch (_) {}
+    if (xhr.status !== 200 || !data.job_id) return fail(data.error || `Upload failed (HTTP ${xhr.status}).`);
+    setProgress('Starting', 0);
+    poll(data.job_id);
+  };
+  xhr.onerror = () => fail('Upload failed. Check your connection and try again.');
+  xhr.send(fd);
+});
+
+function poll(jobId) {
+  const tick = async () => {
+    let s;
+    try { s = await (await fetch(`/api/jobs/${jobId}`)).json(); } catch (_) { return; }
+    if (s.state === 'error') return fail(s.error || 'Mixing failed.');
+    setProgress(s.stage, s.progress || 0);
+    if (s.state === 'done') { clearInterval(pollTimer); renderDone(jobId, s); }
+  };
+  tick();
+  pollTimer = setInterval(tick, 1500);
+}
+
+function renderDone(jobId, s) {
+  const r = s.report;
+  ['stereo', 'left', 'right', 'zip'].forEach(k => $(`dl-${k}`).href = `/api/jobs/${jobId}/download/${k}`);
+  $('summary').innerHTML =
+    `<b>${r.sample_rate} Hz</b>, ${r.bit_depth}-bit WAV · ${fmtTime(r.duration_s)}<br>` +
+    `Loudness: original <b>${r.original_lufs} LUFS</b> → final <b>${r.final_lufs} LUFS</b> ` +
+    `(true peak ${r.final_true_peak} dBTP)<br>` +
+    `AD segments: <b>${r.ad_segments}</b> · ducks: <b>${r.ducks}</b> (${r.ducked_seconds} s ducked)`;
+  $('warnings').innerHTML = (r.warnings || []).map(w => `<div class="warn">${escapeHtml(w)}</div>`).join('');
+  $('log').textContent = (s.log || []).join('\n');
+  show('done');
+}
+
+function fmtTime(sec) {
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = Math.round(sec % 60);
+  return (h ? `${h}:` : '') + `${String(m).padStart(h ? 2 : 1, '0')}:${String(s).padStart(2, '0')}`;
+}
+function escapeHtml(t) { const d = document.createElement('div'); d.textContent = t; return d.innerHTML; }
+
+function resetUI() {
+  clearInterval(pollTimer);
+  files.video = files.ad = null;
+  $('video').value = ''; $('ad').value = '';
+  document.querySelectorAll('.drop').forEach(d => d.classList.remove('has-file'));
+  $('drop-video').querySelector('.file').textContent = 'Click or drop the original episode video';
+  $('drop-ad').querySelector('.file').textContent = 'Click or drop the final AD track (aligned to the video)';
+  $('start').disabled = true;
+  $('job-error').classList.add('hidden');
+  $('retry-row').classList.add('hidden');
+  show('upload');
+}
+</script>
+</body>
+</html>
