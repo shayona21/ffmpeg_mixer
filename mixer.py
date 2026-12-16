@@ -99,10 +99,9 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
 
     if v["channels"] != 2:
         raise MixError(f"Episode audio has {v['channels']} channels. Only stereo is supported for now.")
-    if a["duration"] > dur + config.AD_LONGER_TOLERANCE_S:
-        raise MixError(f"AD audio ({a['duration']:.1f} s) is longer than the episode "
-                       f"({dur:.1f} s). Check that the right files were uploaded.")
-    if a["duration"] < dur:
+    if a["duration"] > dur:
+        log(f"AD is {a['duration'] - dur:.1f} s longer than the episode; trimming the end to match.")
+    elif a["duration"] < dur:
         log(f"AD is {dur - a['duration']:.1f} s shorter than the episode; padding with silence at the end.")
     cb(1.0)
 
