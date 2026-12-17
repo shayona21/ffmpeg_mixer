@@ -1,8 +1,8 @@
 """
 AD Mixer configuration.
 
-Every tunable value lives here. Duck values are standard broadcast starting
-points and should be fine-tuned against the manual process.
+Every tunable value lives here. Ducking and level values are starting points
+to be fine-tuned against the manual process.
 """
 
 import os
@@ -21,12 +21,6 @@ JOB_TTL_HOURS = 24                 # job folders older than this are deleted
 ALLOWED_AUDIO_EXT = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".aif", ".aiff"}
 
 # ---------------------------------------------------------------------------
-# Input handling
-# ---------------------------------------------------------------------------
-AD_LONGER_TOLERANCE_S = 2.0        # AD may be at most this much longer than the original
-                                   # (a shorter AD is expected and padded with silence at the end)
-
-# ---------------------------------------------------------------------------
 # AD clean-up: click removal (FFmpeg adeclick)
 # ---------------------------------------------------------------------------
 DECLICK_ENABLED = True
@@ -43,15 +37,30 @@ AD_GATE_PAD_MS = 150               # keep this much AD before/after each detecte
 AD_GATE_FADE_MS = 10               # fade in/out at gate edges
 
 # ---------------------------------------------------------------------------
-# Ducking (applied to the ORIGINAL audio while AD is speaking)
+# Level statistics of the original episode
+# Measured as EBU R128 momentary loudness (400 ms windows, every 100 ms).
+# Moments quieter than LEVEL_GATE_LUFS (silence, room tone) are ignored.
 # ---------------------------------------------------------------------------
-DUCK_DEPTH_DB = -10.0              # gain on the original during AD
-ATTACK_MS = 300                    # ramp-down length
-RELEASE_MS = 500                   # ramp-up length
-PRE_ROLL_MS = 200                  # duck fully down this long before AD starts
-POST_ROLL_MS = 200                 # stay ducked this long after AD ends
-MERGE_GAP_MS = 1500                # AD cues closer than this share one duck
-RAMP_CURVE = "cosine"              # "cosine" (S-curve) or "linear"; interpolated in dB
+LEVEL_GATE_LUFS = -60.0
+CEILING_PERCENTILE = 95            # "max" level = this percentile of momentary loudness
+CEILING_BELOW_DB = 5.0             # ceiling = max level minus this
+
+# ---------------------------------------------------------------------------
+# Ceiling ducking (applied to the ORIGINAL audio while AD is speaking)
+# While AD plays, any part of the original louder than the ceiling is brought
+# down to it; anything at or below the ceiling is left unchanged.
+# ---------------------------------------------------------------------------
+MAX_REDUCTION_DB = 10.0            # never pull the original down by more than this
+LOOKAHEAD_MS = 300                 # start reducing this early before a loud moment
+GAIN_SMOOTH_MS = 500               # smoothing of the reduction curve (no pumping)
+
+# Fade in/out of the ducking around each AD line
+ATTACK_MS = 500                    # fade-in of the reduction
+RELEASE_MS = 1000                  # fade-out of the reduction (longer = gentler recovery)
+PRE_ROLL_MS = 200                  # reduction fully in this long before AD starts
+POST_ROLL_MS = 300                 # hold this long after AD ends
+MERGE_GAP_MS = 2000                # AD lines closer than this share one duck
+RAMP_CURVE = "cosine"              # "cosine" (S-curve) or "linear"
 
 # AD speech detection (FFmpeg silencedetect on the AD track)
 VAD_THRESHOLD_DB = -40.0           # below this = silence
@@ -62,16 +71,19 @@ ENVELOPE_RATE_HZ = 1000            # resolution of the gain envelope (upsampled 
 
 # ---------------------------------------------------------------------------
 # AD level (set BEFORE mixing)
-# The AD track's integrated loudness is matched to the original episode's,
-# then offset by this amount. 0 = AD speech as loud as the episode overall;
-# negative = quieter AD.
+# The AD track's integrated loudness is set to the episode's MEDIAN momentary
+# loudness (the level of a typical moment), plus this offset.
+# 0 = AD as loud as a typical moment; negative = quieter AD.
 # ---------------------------------------------------------------------------
 AD_LOUDNESS_OFFSET_LU = 0.0
 
 # ---------------------------------------------------------------------------
-# Loudness normalisation (EBU R128 via FFmpeg loudnorm, two-pass, linear)
+# Final loudness (EBU R128). Static gain; loudnorm only if peaks would exceed TRUE_PEAK_DB
 # ---------------------------------------------------------------------------
 LOUDNESS_TARGET = "probe"          # "probe" = match original episode, or a number in LUFS e.g. -24.0
+FINAL_TOLERANCE_LU = 1.0           # final mix may differ from the target by this much
+                                   # without any trim (keeps the original untouched
+                                   # outside AD lines). 0 = always match exactly.
 TRUE_PEAK_DB = -1.0                # true-peak ceiling (dBTP)
 LRA_MAX = 20.0                     # cap for the loudness-range target
 

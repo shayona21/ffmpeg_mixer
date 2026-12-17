@@ -21,7 +21,7 @@
                       border-radius: 6px; display: flex; align-items: center; justify-content: center;
                       color: var(--muted); font-size: 12px; }
   header h1 { font-size: 18px; font-weight: 600; margin: 0; }
-  main { max-width: 680px; margin: 40px auto; padding: 0 20px; }
+  main { max-width: 860px; margin: 40px auto; padding: 0 20px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
           padding: 24px; }
   .sub { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
@@ -100,8 +100,10 @@
       <a class="btn primary" id="dl-stereo">Stereo mix</a>
       <a class="btn secondary" id="dl-left">Left (mono)</a>
       <a class="btn secondary" id="dl-right">Right (mono)</a>
+      <a class="btn secondary" id="dl-plot">Level graph</a>
       <a class="btn secondary" id="dl-zip">All files (.zip)</a>
     </div>
+    <img id="plot" alt="Loudness over time" style="width:100%;border:1px solid var(--border);border-radius:8px;margin-bottom:14px">
     <div class="summary" id="summary"></div>
     <div id="warnings"></div>
     <details><summary>Processing log</summary><pre id="log"></pre></details>
@@ -183,13 +185,16 @@ function poll(jobId) {
 
 function renderDone(jobId, s) {
   const r = s.report;
-  ['stereo', 'left', 'right', 'zip'].forEach(k => $(`dl-${k}`).href = `/api/jobs/${jobId}/download/${k}`);
+  ['stereo', 'left', 'right', 'plot', 'zip'].forEach(k => $(`dl-${k}`).href = `/api/jobs/${jobId}/download/${k}`);
+  $('plot').src = `/api/jobs/${jobId}/plot`;
+  const sgn = v => (v > 0 ? '+' : '') + v;
   $('summary').innerHTML =
     `<b>${r.sample_rate} Hz</b>, ${r.bit_depth}-bit WAV · ${fmtTime(r.duration_s)}<br>` +
     `Loudness: original <b>${r.original_lufs} LUFS</b> → final <b>${r.final_lufs} LUFS</b> ` +
-    `(true peak ${r.final_true_peak} dBTP)<br>` +
-    `AD level: ${r.ad_original_lufs} LUFS, adjusted <b>${r.ad_gain_db > 0 ? '+' : ''}${r.ad_gain_db} dB</b> to match the episode<br>` +
-    `AD segments: <b>${r.ad_segments}</b> · ducks: <b>${r.ducks}</b> (${r.ducked_seconds} s ducked)`;
+    `(trim ${sgn(r.final_trim_db)} dB, true peak ${r.final_true_peak} dBTP)<br>` +
+    `Episode max level (P95) ${r.episode_max_level} LUFS → ceiling <b>${r.ceiling} LUFS</b> · median <b>${r.episode_median} LUFS</b><br>` +
+    `AD: ${r.ad_original_lufs} → <b>${r.ad_target_lufs} LUFS</b> (${sgn(r.ad_gain_db)} dB) · ${r.ad_segments} lines<br>` +
+    `Background reduction while AD plays: average <b>${r.mean_reduction_db} dB</b>, deepest ${r.max_reduction_db} dB`;
   $('warnings').innerHTML = (r.warnings || []).map(w => `<div class="warn">${escapeHtml(w)}</div>`).join('');
   $('log').textContent = (s.log || []).join('\n');
   show('done');

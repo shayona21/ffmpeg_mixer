@@ -125,3 +125,44 @@ def detect_silences(path, duration, threshold_db, min_silence_s, progress_cb=Non
     if current is not None:              # silence runs to the end of the file
         silences.append((current, duration))
     return silences
+
+
+_EBU_FRAME = re.compile(r"t:\s*([\d.]+)\s+TARGET:.*?M:\s*(-?[\d.]+)\s+S:\s*(-?[\d.]+)")
+
+
+def measure_levels(path, duration, progress_cb=None):
+    """
+    EBU R128 measurement with the ebur128 filter, in one pass:
+    integrated loudness, loudness range, true peak, and the momentary (400 ms)
+    and short-term (3 s) loudness every 100 ms.
+
+    Returns {"I", "LRA", "TP", "t", "M", "S"}. M and S are lists aligned with t
+    (the END time of each measurement window, in seconds).
+    """
+    args = ["-v", "verbose", "-i", path, "-map", "0:a:0",
+            "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"]
+    stderr = run_ffmpeg(args, duration, progress_cb)
+
+    t, m, s = [], [], []
+    for line in stderr.splitlines():
+        if "Parsed_ebur128" not in line or "TARGET:" not in line:
+            continue
+        hit = _EBU_FRAME.search(line)
+        if hit:
+            t.append(float(hit.group(1)))
+            m.append(float(hit.group(2)))
+            s.append(float(hit.group(3)))
+
+    summary = stderr[stderr.rfind("Summary:"):]
+    def grab(pattern):
+        hit = re.search(pattern, summary)
+        if not hit:
+            raise FFmpegError(f"Could not parse ebur128 summary ({pattern})")
+        return float(hit.group(1))
+
+    return {
+        "I": grab(r"I:\s*(-?[\d.]+|-inf)\s*LUFS") if "I:" in summary else -70.0,
+        "LRA": grab(r"LRA:\s*(-?[\d.]+)\s*LU"),
+        "TP": grab(r"Peak:\s*(-?[\d.]+|-inf)\s*dBFS"),
+        "t": t, "M": m, "S": s,
+    }

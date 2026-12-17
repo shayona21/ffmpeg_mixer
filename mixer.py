@@ -1,10 +1,10 @@
 """
 AD mixing pipeline (FFmpeg only).
 
-probe -> decode original -> measure original loudness
--> AD: resample, declick, pad -> measure AD loudness -> match AD level to original
--> detect AD speech -> build duck envelope -> duck + mix
--> measure mix -> final loudness trim -> split L / R -> zip
+probe -> decode original -> measure original levels (I, max level, ceiling, median)
+-> AD: resample, declick, pad/trim -> measure AD -> set AD level to episode median
+-> detect AD speech -> build ceiling-duck envelope + AD gate -> duck + mix
+-> measure mix -> final loudness trim -> verify + level graph -> split L / R -> zip
 """
 
 import json
@@ -14,23 +14,26 @@ from array import array
 
 import config
 import envelope
-from ffmpeg_utils import (FFmpegError, ffprobe_audio, measure_loudness,
+import levelplot
+import levels
+from ffmpeg_utils import (FFmpegError, ffprobe_audio, measure_loudness, measure_levels,
                           detect_silences, run_ffmpeg, parse_loudnorm_json)
 
 # (key, label, weight in overall progress)
 STAGES = [
     ("probe",     "Checking files",                 2),
-    ("extract",   "Reading episode audio",          8),
-    ("measure_o", "Measuring episode loudness",    12),
-    ("conform",   "Cleaning AD track (declick)",   14),
-    ("measure_a", "Matching AD level",              8),
+    ("extract",   "Reading episode audio",          7),
+    ("measure_o", "Measuring episode levels",      11),
+    ("conform",   "Cleaning AD track (declick)",   13),
+    ("measure_a", "Setting AD level",               7),
     ("detect",    "Finding AD speech",              5),
-    ("envelope",  "Building duck envelope",         2),
-    ("mix",       "Ducking and mixing",            12),
+    ("envelope",  "Building ducking curve",         4),
+    ("mix",       "Ducking and mixing",            11),
     ("measure_m", "Measuring mix loudness",        10),
-    ("normalise", "Final loudness trim",           20),
+    ("normalise", "Final loudness trim",           12),
+    ("verify",    "Checking final levels",         10),
     ("split",     "Writing Left / Right files",     5),
-    ("package",   "Packaging downloads",            2),
+    ("package",   "Packaging downloads",            3),
 ]
 _TOTAL = sum(w for _, _, w in STAGES)
 
@@ -99,6 +102,8 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
 
     if v["channels"] != 2:
         raise MixError(f"Episode audio has {v['channels']} channels. Only stereo is supported for now.")
+    # The AD is always conformed to the episode length: a longer AD is trimmed
+    # at the end, a shorter one is padded with silence (see step 4).
     if a["duration"] > dur:
         log(f"AD is {a['duration'] - dur:.1f} s longer than the episode; trimming the end to match.")
     elif a["duration"] < dur:
@@ -111,21 +116,29 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
     run_ffmpeg(["-i", orig_path, "-map", "0:a:0", "-vn",
                 "-c:a", "pcm_f32le", orig_wav], dur, cb)
 
-    # 3. Measure original loudness -> target ------------------------------
+    # 3. Measure original levels -------------------------------------------
     cb = prog.stage("measure_o")
-    orig_loud = measure_loudness(orig_wav, dur, cb)
-    log(f"Episode loudness: {orig_loud['input_i']:.1f} LUFS, true peak "
-        f"{orig_loud['input_tp']:.1f} dBTP, LRA {orig_loud['input_lra']:.1f} LU")
+    orig = measure_levels(orig_wav, dur, cb)
+    if orig["I"] < -69:
+        raise MixError("Episode audio appears to be silent; cannot measure its levels.")
+    orig_grid = levels.centred_grid(orig["t"], orig["M"], dur)
+    stats = levels.episode_stats(orig_grid, config.LEVEL_GATE_LUFS,
+                                 config.CEILING_PERCENTILE, config.CEILING_BELOW_DB)
+    if stats is None:
+        raise MixError("Episode audio is too quiet to measure (everything below "
+                       f"{config.LEVEL_GATE_LUFS} LUFS).")
+    log(f"Episode: integrated {orig['I']:.1f} LUFS, true peak {orig['TP']:.1f} dBTP, "
+        f"LRA {orig['LRA']:.1f} LU")
+    log(f"Episode levels (momentary): max (P{config.CEILING_PERCENTILE}) {stats['max_level']:.1f} LUFS, "
+        f"ceiling {stats['ceiling']:.1f} LUFS, median {stats['median']:.1f} LUFS")
+
     if config.LOUDNESS_TARGET == "probe":
-        target_i = orig_loud["input_i"]
-        if target_i < -70:
-            raise MixError("Episode audio appears to be silent; cannot probe a loudness target.")
+        target_i = orig["I"]
     else:
         target_i = float(config.LOUDNESS_TARGET)
     target_i = max(-70.0, min(-5.0, target_i))
-    log(f"Loudness target: {target_i:.1f} LUFS ({'probed' if config.LOUDNESS_TARGET == 'probe' else 'fixed'})")
 
-    # 4. Clean AD: resample, remove clicks, centre in stereo, pad to episode length
+    # 4. Clean AD: resample, remove clicks, centre in stereo, pad/trim ------
     cb = prog.stage("conform")
     ad_wav = os.path.join(work, "ad.wav")
     if a["channels"] == 1:
@@ -142,18 +155,19 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
     if config.DECLICK_ENABLED:
         log(f"AD declicked (adeclick threshold {config.DECLICK_THRESHOLD})")
 
-    # 5. Match AD level to the original BEFORE mixing ----------------------
+    # 5. Set AD level to the episode's MEDIAN level, before mixing -----------
     # Integrated loudness gates out silence, so this measures the AD speech.
     cb = prog.stage("measure_a")
-    ad_loud = measure_loudness(ad_wav, dur, cb)
-    if ad_loud["input_i"] < -69:
+    ad = measure_levels(ad_wav, dur, cb)
+    ad_target = stats["median"] + config.AD_LOUDNESS_OFFSET_LU
+    if ad["I"] < -69:
         ad_gain_db = 0.0
         warnings.append("AD track appears to be silent; its level was not adjusted.")
     else:
-        ad_target = orig_loud["input_i"] + config.AD_LOUDNESS_OFFSET_LU
-        ad_gain_db = ad_target - ad_loud["input_i"]
-        log(f"AD loudness {ad_loud['input_i']:.1f} LUFS -> {ad_target:.1f} LUFS "
-            f"(gain {ad_gain_db:+.1f} dB)")
+        ad_gain_db = ad_target - ad["I"]
+        log(f"AD loudness {ad['I']:.1f} LUFS -> {ad_target:.1f} LUFS "
+            f"(episode median {stats['median']:.1f} {config.AD_LOUDNESS_OFFSET_LU:+.1f} LU; "
+            f"gain {ad_gain_db:+.1f} dB)")
 
     # 6. Detect AD speech --------------------------------------------------
     cb = prog.stage("detect")
@@ -164,15 +178,18 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
     if not speech:
         warnings.append("No AD speech was detected; the episode audio was not ducked.")
 
-    # 7. Build envelope ----------------------------------------------------
+    # 7. Ceiling-ducking curve + AD gate -------------------------------------
     cb = prog.stage("envelope")
     ducks = envelope.build_ducks(
         speech, dur,
         attack_s=config.ATTACK_MS / 1000.0, release_s=config.RELEASE_MS / 1000.0,
         pre_roll_s=config.PRE_ROLL_MS / 1000.0, post_roll_s=config.POST_ROLL_MS / 1000.0,
         merge_gap_s=config.MERGE_GAP_MS / 1000.0)
-    env = envelope.render_envelope(ducks, dur, config.DUCK_DEPTH_DB,
-                                   config.ENVELOPE_RATE_HZ, config.RAMP_CURVE)
+    gain_grid = levels.ceiling_gain_db(
+        orig_grid, stats["ceiling"], config.LEVEL_GATE_LUFS, config.MAX_REDUCTION_DB,
+        config.LOOKAHEAD_MS / 1000.0, config.GAIN_SMOOTH_MS / 1000.0)
+    env, duck_stats = envelope.render_ceiling_envelope(
+        ducks, dur, config.ENVELOPE_RATE_HZ, gain_grid, levels.FRAME_S, config.RAMP_CURVE)
     env_path = os.path.join(work, "envelope.f32")
     envelope.write_f32le(env, env_path)
     gate = (envelope.render_gate(speech, dur, config.AD_GATE_PAD_MS / 1000.0,
@@ -181,9 +198,9 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
     gate_path = os.path.join(work, "gate.f32")
     envelope.write_f32le(gate, gate_path)
     ducked_s = sum(d.up_end - d.down_start for d in ducks)
-    log(f"Ducks after merging: {len(ducks)} ({ducked_s:.1f} s of episode affected)")
-    with open(os.path.join(work, "ducks.json"), "w") as f:
-        json.dump([d.__dict__ for d in ducks], f, indent=1)
+    log(f"Duck windows: {len(ducks)} ({ducked_s:.1f} s). Reduction while AD plays: "
+        f"average {duck_stats['mean_reduction_db']:.1f} dB, "
+        f"deepest {duck_stats['max_reduction_db']:.1f} dB (0 = unchanged)")
     cb(1.0)
 
     # 8. Duck + mix ----------------------------------------------------------
@@ -203,46 +220,56 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
                 "-filter_complex", graph, "-map", "[out]",
                 "-t", f"{dur:.6f}", "-c:a", "pcm_f32le", mixed_wav], dur, cb)
 
-    # 8. Measure mix ---------------------------------------------------------
+    # 9. Measure mix ---------------------------------------------------------
     cb = prog.stage("measure_m")
-    mix_loud = measure_loudness(mixed_wav, dur, cb)
-    log(f"Mix before normalising: {mix_loud['input_i']:.1f} LUFS, "
-        f"true peak {mix_loud['input_tp']:.1f} dBTP")
+    mix = measure_levels(mixed_wav, dur, cb)
+    log(f"Mix before final trim: {mix['I']:.1f} LUFS, true peak {mix['TP']:.1f} dBTP")
 
-    # 9. Normalise ------------------------------------------------------------
-    # Preferred: one static gain change (exact, keeps the mix's dynamics).
-    # If that gain would push true peak over the ceiling, fall back to
-    # FFmpeg loudnorm, which limits peaks.
+    # 10. Final loudness trim -------------------------------------------------
+    # Ducking loud passages lowers the mix's integrated loudness slightly.
+    # Re-raising the whole mix would make the original louder everywhere
+    # outside the AD lines, so the trim is only applied when the mix falls
+    # outside the tolerance, and only by the minimum needed to get back in.
+    # Preferred: one static gain (exact, keeps the mix's dynamics). If that
+    # would push true peak over the limit, fall back to loudnorm (limits peaks).
     cb = prog.stage("normalise")
     codec = PCM_CODEC.get(config.OUTPUT_BIT_DEPTH, "pcm_s24le")
     stereo_name = f"{out_basename}_AD_mix_stereo.wav"
     stereo_path = os.path.join(out, stereo_name)
-    gain_db = target_i - mix_loud["input_i"]
-    if mix_loud["input_tp"] + gain_db <= config.TRUE_PEAK_DB:
-        norm_type = "static gain"
-        log(f"Normalising with static gain {gain_db:+.2f} dB")
+    off = target_i - mix["I"]
+    tol = config.FINAL_TOLERANCE_LU
+    gain_db = 0.0 if abs(off) <= tol else off - tol * (1 if off > 0 else -1)
+    if mix["TP"] + gain_db <= config.TRUE_PEAK_DB:
+        norm_type = "none (within tolerance)" if gain_db == 0 else "static gain"
+        log(f"Mix is {-off:+.2f} LU from target (tolerance ±{tol}); final trim {gain_db:+.2f} dB")
         run_ffmpeg(["-i", mixed_wav, "-af", f"volume={gain_db:.4f}dB",
                     "-c:a", codec, stereo_path], dur, cb)
     else:
-        lra = max(1.0, min(config.LRA_MAX, mix_loud["input_lra"] + 1.0))
-        ln = (f"loudnorm=I={target_i:.2f}:TP={config.TRUE_PEAK_DB}:LRA={lra:.1f}"
-              f":measured_I={mix_loud['input_i']}:measured_TP={mix_loud['input_tp']}"
-              f":measured_LRA={mix_loud['input_lra']}:measured_thresh={mix_loud['input_thresh']}"
-              f":offset={mix_loud['target_offset']}:linear=true:print_format=json")
+        ml = measure_loudness(mixed_wav, dur, None)
+        lra = max(1.0, min(config.LRA_MAX, ml["input_lra"] + 1.0))
+        ln = (f"loudnorm=I={mix['I'] + gain_db:.2f}:TP={config.TRUE_PEAK_DB}:LRA={lra:.1f}"
+              f":measured_I={ml['input_i']}:measured_TP={ml['input_tp']}"
+              f":measured_LRA={ml['input_lra']}:measured_thresh={ml['input_thresh']}"
+              f":offset={ml['target_offset']}:linear=true:print_format=json")
         stderr = run_ffmpeg(["-i", mixed_wav, "-af", f"{ln},aresample={sr}",
                              "-ar", str(sr), "-c:a", codec, stereo_path], dur, cb)
         norm_type = "loudnorm " + parse_loudnorm_json(stderr).get("normalization_type", "")
-        w = (f"Reaching {target_i:.1f} LUFS needed {gain_db:+.1f} dB of gain, which would push "
+        w = (f"Reaching {mix['I'] + gain_db:.1f} LUFS needed {gain_db:+.1f} dB of gain, which would push "
              f"true peak above {config.TRUE_PEAK_DB} dBTP, so peaks were limited ({norm_type}). "
              f"Final loudness may differ slightly from the target.")
         warnings.append(w)
         log(w)
 
-    # Verify the result
-    final = measure_loudness(stereo_path, dur, None)
-    log(f"Final mix: {final['input_i']:.1f} LUFS, true peak {final['input_tp']:.1f} dBTP")
+    # 11. Verify + level graph -------------------------------------------------
+    cb = prog.stage("verify")
+    final = measure_levels(stereo_path, dur, cb)
+    final_grid = levels.centred_grid(final["t"], final["M"], dur)
+    log(f"Final mix: {final['I']:.1f} LUFS, true peak {final['TP']:.1f} dBTP")
+    plot_name = f"{out_basename}_AD_mix_levels.svg"
+    levelplot.write_svg(os.path.join(out, plot_name), dur, orig_grid, final_grid,
+                        stats["ceiling"], stats["max_level"], stats["median"], speech)
 
-    # 10. Split into Left / Right mono files --------------------------------
+    # 12. Split into Left / Right mono files --------------------------------
     cb = prog.stage("split")
     left_name = f"{out_basename}_AD_mix_L.wav"
     right_name = f"{out_basename}_AD_mix_R.wav"
@@ -251,33 +278,45 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
                 "-map", "[L]", "-c:a", codec, os.path.join(out, left_name),
                 "-map", "[R]", "-c:a", codec, os.path.join(out, right_name)], dur, cb)
 
-    # 11. Report + zip --------------------------------------------------------
+    # 13. Report + zip --------------------------------------------------------
     cb = prog.stage("package")
     report = {
         "sample_rate": sr,
         "bit_depth": config.OUTPUT_BIT_DEPTH,
         "duration_s": round(dur, 3),
-        "original_lufs": round(orig_loud["input_i"], 1),
-        "original_true_peak": round(orig_loud["input_tp"], 1),
+        "original_lufs": round(orig["I"], 1),
+        "original_true_peak": round(orig["TP"], 1),
+        "episode_max_level": round(stats["max_level"], 1),
+        "ceiling": round(stats["ceiling"], 1),
+        "episode_median": round(stats["median"], 1),
         "target_lufs": round(target_i, 1),
-        "final_lufs": round(final["input_i"], 1),
-        "final_true_peak": round(final["input_tp"], 1),
+        "final_lufs": round(final["I"], 1),
+        "final_true_peak": round(final["TP"], 1),
+        "final_trim_db": round(gain_db, 2),
         "normalization_type": norm_type,
-        "ad_original_lufs": round(ad_loud["input_i"], 1),
+        "ad_original_lufs": round(ad["I"], 1),
+        "ad_target_lufs": round(ad_target, 1),
         "ad_gain_db": round(ad_gain_db, 1),
         "ad_segments": len(speech),
         "ducks": len(ducks),
         "ducked_seconds": round(ducked_s, 1),
+        "mean_reduction_db": round(duck_stats["mean_reduction_db"], 1),
+        "max_reduction_db": round(duck_stats["max_reduction_db"], 1),
         "settings": {
-            "duck_depth_db": config.DUCK_DEPTH_DB, "attack_ms": config.ATTACK_MS,
-            "release_ms": config.RELEASE_MS, "pre_roll_ms": config.PRE_ROLL_MS,
-            "post_roll_ms": config.POST_ROLL_MS, "merge_gap_ms": config.MERGE_GAP_MS,
+            "ceiling_percentile": config.CEILING_PERCENTILE,
+            "ceiling_below_db": config.CEILING_BELOW_DB,
+            "max_reduction_db": config.MAX_REDUCTION_DB,
+            "lookahead_ms": config.LOOKAHEAD_MS, "gain_smooth_ms": config.GAIN_SMOOTH_MS,
+            "attack_ms": config.ATTACK_MS, "release_ms": config.RELEASE_MS,
+            "pre_roll_ms": config.PRE_ROLL_MS, "post_roll_ms": config.POST_ROLL_MS,
+            "merge_gap_ms": config.MERGE_GAP_MS,
             "ad_loudness_offset_lu": config.AD_LOUDNESS_OFFSET_LU,
             "declick": _declick_filter(), "ad_gate": config.AD_GATE_ENABLED,
             "true_peak_db": config.TRUE_PEAK_DB,
         },
         "warnings": warnings,
-        "files": {"stereo": stereo_name, "left": left_name, "right": right_name},
+        "files": {"stereo": stereo_name, "left": left_name, "right": right_name,
+                  "plot": plot_name},
     }
     report_name = f"{out_basename}_AD_mix_report.json"
     with open(os.path.join(out, report_name), "w") as f:
@@ -285,7 +324,7 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
 
     zip_name = f"{out_basename}_AD_mix.zip"
     with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_STORED) as z:
-        for name in (stereo_name, left_name, right_name, report_name):
+        for name in (stereo_name, left_name, right_name, plot_name, report_name):
             z.write(os.path.join(out, name), name)
     report["files"]["zip"] = zip_name
     cb(1.0)

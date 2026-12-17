@@ -62,30 +62,53 @@ def _shape(x, curve):
     return 0.5 - 0.5 * math.cos(math.pi * x)   # cosine S-curve
 
 
-def render_envelope(ducks, duration, depth_db, rate_hz, curve="cosine"):
+def render_ceiling_envelope(ducks, duration, rate_hz, gain_grid_db, grid_step_s, curve="cosine"):
     """
-    Render linear gain values (1.0 = unity) at rate_hz samples per second.
-    Ramps are interpolated in dB, which sounds more even than linear gain.
+    Linear gain for the original audio (1.0 = unchanged), at rate_hz.
+
+    Outside duck windows the gain is 1.0. Inside a window the gain is the
+    ceiling reduction gain_grid_db (sampled every grid_step_s), scaled by a
+    0 -> 1 -> 0 weight that fades the reduction in before the AD line and out
+    after it. Scaling the dB value means the fades are smooth in dB.
+
+    Returns (envelope, stats) where stats has the mean and max reduction (dB)
+    applied while the AD is playing.
     """
     n = int(math.ceil(duration * rate_hz)) + 1
     env = array("f", [1.0]) * n
-    duck_gain = 10 ** (depth_db / 20.0)
+    g_last = len(gain_grid_db) - 1
+    total, count, deepest = 0.0, 0, 0.0
 
     def idx(t):
         return max(0, min(n, int(round(t * rate_hz))))
 
+    def gain_at(t):
+        pos = t / grid_step_s
+        k = int(pos)
+        if k >= g_last:
+            return gain_grid_db[g_last]
+        a = pos - k
+        return gain_grid_db[k] + a * (gain_grid_db[k + 1] - gain_grid_db[k])
+
     for d in ducks:
         a0, a1 = idx(d.down_start), idx(d.down_end)
         r0, r1 = idx(d.up_start), idx(d.up_end)
-        for i in range(a0, a1):                                   # ramp down
-            x = (i - a0) / max(1, a1 - a0)
-            env[i] = 10 ** (depth_db * _shape(x, curve) / 20.0)
-        if r0 > a1:                                               # hold
-            env[a1:r0] = array("f", [duck_gain]) * (r0 - a1)
-        for i in range(r0, r1):                                   # ramp up
-            x = (i - r0) / max(1, r1 - r0)
-            env[i] = 10 ** (depth_db * (1.0 - _shape(x, curve)) / 20.0)
-    return env
+        for i in range(a0, r1):
+            if i < a1:
+                w = _shape((i - a0) / max(1, a1 - a0), curve)          # fade in
+            elif i < r0:
+                w = 1.0                                                # hold
+            else:
+                w = 1.0 - _shape((i - r0) / max(1, r1 - r0), curve)    # fade out
+            g = w * gain_at(i / rate_hz)
+            env[i] = 10 ** (g / 20.0)
+            if a1 <= i < r0:
+                total += g
+                count += 1
+                deepest = min(deepest, g)
+    stats = {"mean_reduction_db": (total / count) if count else 0.0,
+             "max_reduction_db": deepest}
+    return env, stats
 
 
 def render_gate(speech, duration, pad_s, fade_s, rate_hz):

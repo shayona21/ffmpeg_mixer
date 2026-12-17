@@ -148,6 +148,18 @@ def download(job_id, kind):
                                as_attachment=True)
 
 
+@app.route("/api/jobs/<job_id>/plot")
+def plot(job_id):
+    status = _read_status(job_id)
+    if status.get("state") != "done":
+        abort(404)
+    name = (status["report"]["files"] or {}).get("plot")
+    if not name:
+        abort(404)
+    return send_from_directory(os.path.join(_job_dir(job_id), "output"), name,
+                               mimetype="image/svg+xml")
+
+
 @app.errorhandler(413)
 def too_large(_):
     return jsonify(error=f"Upload too large (limit {config.MAX_UPLOAD_GB} GB)."), 413
