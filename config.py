@@ -42,15 +42,19 @@ AD_GATE_FADE_MS = 10               # fade in/out at gate edges
 # Moments quieter than LEVEL_GATE_LUFS (silence, room tone) are ignored.
 # ---------------------------------------------------------------------------
 LEVEL_GATE_LUFS = -60.0
-CEILING_PERCENTILE = 95            # "max" level = this percentile of momentary loudness
-CEILING_BELOW_DB = 5.0             # ceiling = max level minus this
+CEILING_PERCENTILE = 95            # reported only: "max" level = this percentile
+CEILING_BELOW_DB = 5.0             # reported only (old rule: max level minus this)
 
 # ---------------------------------------------------------------------------
-# Ceiling ducking (applied to the ORIGINAL audio while AD is speaking)
-# While AD plays, any part of the original louder than the ceiling is brought
-# down to it; anything at or below the ceiling is left unchanged.
+# Ducking (applied to the ORIGINAL audio while AD is speaking)
+# While AD plays, the original is kept at least MIN_SEPARATION_DB below the AD
+# voice: anything louder than (AD level - MIN_SEPARATION_DB) is brought down to
+# it. Quieter moments still get MIN_DUCK_DB, so every AD line has an audible
+# dip. Outside AD lines the original is untouched.
 # ---------------------------------------------------------------------------
-MAX_REDUCTION_DB = 10.0            # never pull the original down by more than this
+MIN_SEPARATION_DB = 8.0            # background at least this far below the AD voice
+MIN_DUCK_DB = 3.0                  # every AD line dips the background at least this much
+MAX_REDUCTION_DB = 15.0            # never pull the original down by more than this
 LOOKAHEAD_MS = 300                 # start reducing this early before a loud moment
 GAIN_SMOOTH_MS = 500               # smoothing of the reduction curve (no pumping)
 
@@ -84,8 +88,19 @@ LOUDNESS_TARGET = "probe"          # "probe" = match original episode, or a numb
 FINAL_TOLERANCE_LU = 1.0           # final mix may differ from the target by this much
                                    # without any trim (keeps the original untouched
                                    # outside AD lines). 0 = always match exactly.
+FINAL_ALLOW_BOOST = False          # False: the final trim may only LOWER the mix. Raising it
+                                   # would lift the episode above the original outside AD lines.
 TRUE_PEAK_DB = -1.0                # true-peak ceiling (dBTP)
 LRA_MAX = 20.0                     # cap for the loudness-range target
+
+# ---------------------------------------------------------------------------
+# Google Drive (same service account + Shared Drive as the AD / Dubbing tools)
+# Outputs go to <Shared Drive>/ad_mixer/<date>/<episode>/. Either value can be
+# overridden with an environment variable of the same name.
+# ---------------------------------------------------------------------------
+DRIVE_ENABLED = True
+GDRIVE_SA_JSON = os.environ.get("GDRIVE_SA_JSON", "/home/webserver/secrets/gdrive-sa.json")
+GDRIVE_ROOT_FOLDER_ID = os.environ.get("GDRIVE_ROOT_FOLDER_ID", "0AEcbFjp43dkxUk9PVA")
 
 # ---------------------------------------------------------------------------
 # Output

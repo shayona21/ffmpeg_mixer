@@ -1,6 +1,7 @@
 """
-Level graph: momentary loudness of the original vs the final mix over time,
-with the ceiling, the median (AD target) and the AD lines marked.
+Level graph: momentary loudness of the original episode (blue), the original
+after ducking (red) and the AD at its mixing level (green), with the AD lines,
+the AD level and the background limit under AD marked.
 Writes a self-contained SVG (no plotting libraries needed).
 """
 
@@ -10,14 +11,15 @@ Y_MIN = -60.0
 
 
 def _bucket_max(grid, n_buckets):
-    """Downsample a 10 Hz loudness grid to n_buckets points (max per bucket)."""
+    """Downsample a 10 Hz loudness grid to n_buckets points (max per bucket).
+    None values (silent AD) are skipped; an all-None bucket stays None."""
     if not grid:
         return []
     size = max(1, len(grid) / n_buckets)
     out, i = [], 0.0
     while int(i) < len(grid):
-        chunk = grid[int(i): max(int(i) + 1, int(i + size))]
-        out.append(max(chunk))
+        chunk = [v for v in grid[int(i): max(int(i) + 1, int(i + size))] if v is not None]
+        out.append(max(chunk) if chunk else None)
         i += size
     return out
 
@@ -28,9 +30,11 @@ def _fmt_time(sec):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def write_svg(path, duration, orig_grid, final_grid, ceiling, max_level, median, speech):
+def write_svg(path, duration, orig_grid, ducked_grid, ad_grid, ad_level, duck_threshold, speech):
+    """ad_grid may contain None where the AD is silent."""
     pw, ph = W - L - R, H - T - B
-    top_db = max(max_level + 3, ceiling + 6, -10.0)
+    peak = max([v for v in orig_grid if v > -70] + [v for v in ad_grid if v is not None] + [-30.0])
+    top_db = max(peak + 3, -10.0)
     top_db = float(int(top_db / 5 + (1 if top_db > 0 else 0)) * 5)
 
     def x(t):
@@ -45,7 +49,14 @@ def write_svg(path, duration, orig_grid, final_grid, ceiling, max_level, median,
         if not pts:
             return ""
         step = duration / len(pts)
-        return "M" + " L".join(f"{x((i + 0.5) * step):.1f},{y(v):.1f}" for i, v in enumerate(pts))
+        d, pen = [], False
+        for i, v in enumerate(pts):
+            if v is None:
+                pen = False
+                continue
+            d.append(f"{'L' if pen else 'M'}{x((i + 0.5) * step):.1f},{y(v):.1f}")
+            pen = True
+        return " ".join(d)
 
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" '
              f'font-family="-apple-system,Segoe UI,Roboto,sans-serif" font-size="11">',
@@ -71,25 +82,26 @@ def write_svg(path, duration, orig_grid, final_grid, ceiling, max_level, median,
                  f'transform="rotate(-90 22 {T + ph / 2:.0f})" text-anchor="middle">LUFS (momentary)</text>')
 
     # Reference lines
-    refs = ((max_level, "#6b7280", "2 3", f"Max level (P95) {max_level:.1f} LUFS"),
-            (ceiling, "#15803d", "7 4", f"Ceiling {ceiling:.1f} LUFS"),
-            (median, "#7c3aed", "2 3", f"Median / AD target {median:.1f} LUFS"))
+    refs = ((ad_level, "#15803d", "2 3", f"AD level = episode median {ad_level:.1f} LUFS"),
+            (duck_threshold, "#0f172a", "8 4", f"Background limit under AD {duck_threshold:.1f} LUFS"))
     for val, colour, dash, _ in refs:
         parts.append(f'<line x1="{L}" x2="{W - R}" y1="{y(val):.1f}" y2="{y(val):.1f}" '
                      f'stroke="{colour}" stroke-width="1.4" stroke-dasharray="{dash}"/>')
 
-    # Curves: original blue, final mix red
+    # Curves: original blue, original after ducking red, AD green
+    parts.append(f'<path d="{line_path(ducked_grid)}" fill="none" stroke="#dc2626" stroke-width="1.6"/>')
     parts.append(f'<path d="{line_path(orig_grid)}" fill="none" stroke="#2563eb" stroke-width="1.1"/>')
-    parts.append(f'<path d="{line_path(final_grid)}" fill="none" stroke="#dc2626" stroke-width="1.2" opacity="0.9"/>')
+    parts.append(f'<path d="{line_path(ad_grid)}" fill="none" stroke="#16a34a" stroke-width="1.3"/>')
 
     # Key, below the graph in two rows
     items = [("#2563eb", "Original episode", "line", None),
-             ("#dc2626", "Final mix", "line", None),
+             ("#dc2626", "Original after ducking", "line", None),
+             ("#16a34a", "AD (at mixing level)", "line", None),
              ("#7c3aed", "AD playing", "box", None)] + \
             [(c, lbl, "ref", d) for _, c, d, lbl in refs]
     kx, ky = L, H - B + 50
     for n, (colour, label, kind, dash) in enumerate(items):
-        if n == 3:
+        if n == 4:
             kx, ky = L, ky + 24
         if kind == "box":
             parts.append(f'<rect x="{kx}" y="{ky - 9}" width="24" height="12" fill="{colour}" opacity="0.18" '

@@ -1,7 +1,8 @@
 """
 Interactive level graph: a self-contained HTML page (no external libraries)
-showing momentary loudness of the original episode (blue) vs the final mix
-(red), with AD lines, ceiling, P95 max level and median marked.
+showing momentary loudness of the original episode (blue), the original after
+ducking (red) and the AD track at its mixing level (green), with the AD lines,
+the AD level and the background limit under AD marked.
 
 Zoom (15 s ... full episode), scroll left/right, overview strip to jump,
 prev/next AD buttons, and hover read-outs.
@@ -14,17 +15,22 @@ def _r(grid):
     return [round(max(-70.0, v), 1) for v in grid]
 
 
-def write_html(path, title, duration, orig_grid, final_grid, ceiling, max_level, median,
+def _r_gated(grid):
+    """AD curve: None where the AD is silent, so the line breaks between lines."""
+    return [round(v, 1) if v is not None else None for v in grid]
+
+
+def write_html(path, title, duration, orig_grid, ducked_grid, ad_grid, ad_level, duck_threshold,
                speech, step_s=0.1):
     data = {
         "title": title,
         "duration": round(duration, 3),
         "step": step_s,
         "orig": _r(orig_grid),
-        "mix": _r(final_grid),
-        "ceiling": round(ceiling, 1),
-        "max_level": round(max_level, 1),
-        "median": round(median, 1),
+        "ducked": _r(ducked_grid),
+        "ad": _r_gated(ad_grid),
+        "ad_level": round(ad_level, 1),
+        "threshold": round(duck_threshold, 1),
         "speech": [[round(s, 2), round(e, 2)] for s, e in speech],
     }
     html = (_TEMPLATE
@@ -57,7 +63,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
   #plot { position: sticky; left: 0; display: block; height: 330px; cursor: crosshair; }
   .legend { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-top: 14px; padding: 10px 12px;
             border: 1px solid #eef0f4; border-radius: 8px; font-size: 12px; }
-  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .legend span, .legend label { display: inline-flex; align-items: center; gap: 7px; }
+  .legend label { cursor: pointer; }
+  .legend input { margin: 0; }
   .sw { width: 24px; height: 0; border-top: 2.5px solid; }
   .sw.dash { border-top-style: dashed; border-top-width: 2px; }
   .sw.dot { border-top-style: dotted; border-top-width: 2px; }
@@ -81,10 +89,13 @@ _TEMPLATE = r"""<!DOCTYPE html>
 </div>
 <script>
 const D = __DATA__;
-const C = { orig: '#2563eb', mix: '#dc2626', ad: 'rgba(124,58,237,0.13)', adEdge: 'rgba(124,58,237,0.45)',
-            max: '#6b7280', ceil: '#15803d', med: '#7c3aed', grid: '#eef0f4', axis: '#6b7385' };
+const C = { orig: '#2563eb', ducked: '#dc2626', adv: '#16a34a', ad: 'rgba(124,58,237,0.10)',
+            adEdge: 'rgba(124,58,237,0.45)', lvl: '#15803d', thr: '#0f172a',
+            grid: '#eef0f4', axis: '#6b7385' };
+const SHOW = { orig: true, ducked: true, adv: true };
+const PEAK = Math.max(...D.orig.filter(v => v > -70), ...D.ad.filter(v => v !== null), -30);
 const ML = 52, MR = 18, MT = 14, MB = 30, H = 330, YMIN = -60;
-const YTOP = Math.ceil(Math.max(D.max_level + 3, D.ceiling + 6, -10) / 5) * 5;
+const YTOP = Math.ceil(Math.max(PEAK + 3, -10) / 5) * 5;
 const N = D.orig.length, DUR = D.duration, STEP = D.step;
 const ZOOMS = [[15, '15 s'], [30, '30 s'], [60, '1 min'], [120, '2 min'], [300, '5 min'], [0, 'Full']];
 const sc = document.getElementById('sc'), sp = document.getElementById('sp');
@@ -131,7 +142,9 @@ function curve(arr, colour, width, a, b) {
   let first = true;
   for (let i = i0; i <= i1; i += stride) {
     let v = arr[i];
-    for (let k = 1; k < stride && i + k <= i1; k++) v = Math.max(v, arr[i + k]);
+    for (let k = 1; k < stride && i + k <= i1; k++)
+      if (arr[i + k] !== null) v = v === null ? arr[i + k] : Math.max(v, arr[i + k]);
+    if (v === null) { first = true; continue; }           // gap (silent AD)
     const px = X(i * STEP), py = Y(v);
     if (first) { ctx.moveTo(px, py); first = false; } else ctx.lineTo(px, py);
   }
@@ -175,11 +188,13 @@ function draw() {
   for (let t = Math.ceil(a / ts) * ts; t <= b; t += ts) {
     ctx.beginPath(); ctx.moveTo(X(t), MT); ctx.lineTo(X(t), H - MB); ctx.stroke();
   }
-  hline(D.max_level, C.max, [2, 3]);
-  hline(D.ceiling, C.ceil, [7, 4]);
-  hline(D.median, C.med, [2, 3]);
-  curve(D.orig, C.orig, 1.4, a, b);
-  curve(D.mix, C.mix, 1.6, a, b);
+  hline(D.ad_level, C.lvl, [2, 3]);
+  hline(D.threshold, C.thr, [8, 4]);
+  // Ducked first, original on top: outside AD lines the two are identical, so
+  // red only shows where ducking actually changed the episode.
+  if (SHOW.ducked) curve(D.ducked, C.ducked, 2.0, a, b);
+  if (SHOW.orig) curve(D.orig, C.orig, 1.3, a, b);
+  if (SHOW.adv) curve(D.ad, C.adv, 1.7, a, b);
   ctx.restore();
 
   // time labels
@@ -192,19 +207,23 @@ function draw() {
     const t = a + (mouseX - ML) / pps, i = Math.max(0, Math.min(N - 1, Math.round(t / STEP)));
     ctx.strokeStyle = '#1d2330'; ctx.globalAlpha = 0.35; ctx.beginPath();
     ctx.moveTo(mouseX, MT); ctx.lineTo(mouseX, H - MB); ctx.stroke(); ctx.globalAlpha = 1;
-    const ad = inAD(t), diff = D.mix[i] - D.orig[i];
+    const ad = inAD(t), duck = D.ducked[i] - D.orig[i], av = D.ad[i];
     const rows = [[fmt(t, true) + (ad ? '   AD playing' : ''), '#1d2330'],
-                  ['Original  ' + D.orig[i].toFixed(1) + ' LUFS', C.orig],
-                  ['Final mix ' + D.mix[i].toFixed(1) + ' LUFS', C.mix],
-                  ['Change    ' + (diff >= 0 ? '+' : '') + diff.toFixed(1) + ' dB', '#1d2330']];
+                  ['Original     ' + D.orig[i].toFixed(1) + ' LUFS', C.orig],
+                  ['After ducking ' + D.ducked[i].toFixed(1) + ' LUFS', C.ducked],
+                  ['AD           ' + (av === null ? '  silent' : av.toFixed(1) + ' LUFS'), C.adv],
+                  ['Ducking      ' + (duck >= 0 ? '+' : '') + duck.toFixed(1) + ' dB', '#1d2330']];
+    if (av !== null) rows.push(['AD above bg  ' + (av - D.ducked[i] >= 0 ? '+' : '') +
+                                (av - D.ducked[i]).toFixed(1) + ' dB', '#1d2330']);
     ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const bw = 196, bh = rows.length * 17 + 12;
+    const bw = 250, bh = rows.length * 17 + 12;
     let bx = mouseX + 12; if (bx + bw > ML + plotW) bx = mouseX - 12 - bw;
     ctx.fillStyle = 'rgba(255,255,255,0.95)'; ctx.strokeStyle = '#d5d9e2';
     ctx.fillRect(bx, MT + 8, bw, bh); ctx.strokeRect(bx + 0.5, MT + 8.5, bw - 1, bh - 1);
     ctx.textAlign = 'left'; ctx.textBaseline = 'top';
     rows.forEach(([txt, col], k) => { ctx.fillStyle = col; ctx.fillText(txt, bx + 9, MT + 15 + k * 17); });
-    [[D.orig[i], C.orig], [D.mix[i], C.mix]].forEach(([v, col]) => {
+    [[D.orig[i], C.orig, 'orig'], [D.ducked[i], C.ducked, 'ducked'], [av, C.adv, 'adv']]
+      .filter(([v, , k]) => SHOW[k] && v !== null).forEach(([v, col]) => {
       ctx.fillStyle = col; ctx.beginPath(); ctx.arc(mouseX, Y(v), 3.5, 0, 7); ctx.fill();
     });
   }
@@ -261,14 +280,18 @@ window.addEventListener('mouseup', () => { dragging = false; });
 window.addEventListener('resize', () => layout());
 
 // Legend (bottom)
+const tog = (k, colour, label) =>
+  `<label><input type="checkbox" data-k="${k}" checked><i class="sw" style="border-color:${colour}"></i>${label}</label>`;
 document.getElementById('legend').innerHTML = [
-  `<span><i class="sw" style="border-color:${C.orig}"></i>Original episode</span>`,
-  `<span><i class="sw" style="border-color:${C.mix}"></i>Final mix</span>`,
+  tog('orig', C.orig, 'Original episode'),
+  tog('ducked', C.ducked, 'Original after ducking'),
+  tog('adv', C.adv, 'AD (at mixing level)'),
   `<span><i class="adbox"></i>AD playing</span>`,
-  `<span><i class="sw dot" style="border-color:${C.max}"></i>Max level (P95) ${D.max_level} LUFS</span>`,
-  `<span><i class="sw dash" style="border-color:${C.ceil}"></i>Ceiling ${D.ceiling} LUFS</span>`,
-  `<span><i class="sw dot" style="border-color:${C.med}"></i>Median / AD target ${D.median} LUFS</span>`
+  `<span><i class="sw dot" style="border-color:${C.lvl}"></i>AD level = episode median ${D.ad_level} LUFS</span>`,
+  `<span><i class="sw dash" style="border-color:${C.thr}"></i>Background limit under AD ${D.threshold} LUFS</span>`
 ].join('');
+document.querySelectorAll('#legend input').forEach(cb =>
+  cb.addEventListener('change', () => { SHOW[cb.dataset.k] = cb.checked; redraw(); }));
 
 layout(win / 2);
 </script></body></html>

@@ -1,9 +1,9 @@
 """
 AD mixing pipeline (FFmpeg only).
 
-probe -> decode original -> measure original levels (I, max level, ceiling, median)
+probe -> decode original -> measure original levels (I, P95, median)
 -> AD: resample, declick, pad/trim -> measure AD -> set AD level to episode median
--> detect AD speech -> build ceiling-duck envelope + AD gate -> duck + mix
+-> detect AD speech -> duck envelope (background kept MIN_SEPARATION_DB under the AD) + AD gate -> duck + mix
 -> measure mix -> final loudness trim -> verify + level graph -> split L / R -> zip
 """
 
@@ -13,6 +13,7 @@ import zipfile
 from array import array
 
 import config
+import drive_upload
 import envelope
 import levelplot
 import levelviewer
@@ -35,6 +36,7 @@ STAGES = [
     ("verify",    "Checking final levels",         10),
     ("split",     "Writing Left / Right files",     5),
     ("package",   "Packaging downloads",            3),
+    ("drive",     "Uploading to Google Drive",     10),
 ]
 _TOTAL = sum(w for _, _, w in STAGES)
 
@@ -130,8 +132,8 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
                        f"{config.LEVEL_GATE_LUFS} LUFS).")
     log(f"Episode: integrated {orig['I']:.1f} LUFS, true peak {orig['TP']:.1f} dBTP, "
         f"LRA {orig['LRA']:.1f} LU")
-    log(f"Episode levels (momentary): max (P{config.CEILING_PERCENTILE}) {stats['max_level']:.1f} LUFS, "
-        f"ceiling {stats['ceiling']:.1f} LUFS, median {stats['median']:.1f} LUFS")
+    log(f"Episode levels (momentary): P{config.CEILING_PERCENTILE} {stats['max_level']:.1f} LUFS, "
+        f"median {stats['median']:.1f} LUFS")
 
     if config.LOUDNESS_TARGET == "probe":
         target_i = orig["I"]
@@ -186,9 +188,16 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         attack_s=config.ATTACK_MS / 1000.0, release_s=config.RELEASE_MS / 1000.0,
         pre_roll_s=config.PRE_ROLL_MS / 1000.0, post_roll_s=config.POST_ROLL_MS / 1000.0,
         merge_gap_s=config.MERGE_GAP_MS / 1000.0)
+    # Background limit while AD plays: MIN_SEPARATION_DB below the AD voice.
+    # Louder background is brought down to it; quieter background still gets
+    # MIN_DUCK_DB so every AD line has an audible dip.
+    duck_threshold = ad_target - config.MIN_SEPARATION_DB
+    log(f"Background limit under AD: {duck_threshold:.1f} LUFS (AD level {ad_target:.1f} - "
+        f"{config.MIN_SEPARATION_DB:.0f} dB); minimum dip {config.MIN_DUCK_DB:.0f} dB, "
+        f"maximum {config.MAX_REDUCTION_DB:.0f} dB")
     gain_grid = levels.ceiling_gain_db(
-        orig_grid, stats["ceiling"], config.LEVEL_GATE_LUFS, config.MAX_REDUCTION_DB,
-        config.LOOKAHEAD_MS / 1000.0, config.GAIN_SMOOTH_MS / 1000.0)
+        orig_grid, duck_threshold, config.LEVEL_GATE_LUFS, config.MAX_REDUCTION_DB,
+        config.LOOKAHEAD_MS / 1000.0, config.GAIN_SMOOTH_MS / 1000.0, config.MIN_DUCK_DB)
     env, duck_stats = envelope.render_ceiling_envelope(
         ducks, dur, config.ENVELOPE_RATE_HZ, gain_grid, levels.FRAME_S, config.RAMP_CURVE)
     env_path = os.path.join(work, "envelope.f32")
@@ -209,17 +218,19 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
     mixed_wav = os.path.join(work, "mixed.wav")
     graph = (
         f"[2:a]aresample={sr},pan=stereo|c0=c0|c1=c0,apad[env];"
-        f"[0:a][env]amultiply[duck];"
+        f"[0:a][env]amultiply,asplit=2[duck][duckonly];"
         f"[3:a]aresample={sr},pan=stereo|c0=c0|c1=c0,apad[gate];"
         f"[1:a]volume={ad_gain_db:.4f}dB[adv];"
         f"[adv][gate]amultiply[ad];"
         f"[duck][ad]amerge=inputs=2,pan=stereo|c0=c0+c2|c1=c1+c3[out]"
     )
+    ducked_wav = os.path.join(work, "ducked_original.wav")
     run_ffmpeg(["-i", orig_wav, "-i", ad_wav,
                 "-f", "f32le", "-ar", str(config.ENVELOPE_RATE_HZ), "-ac", "1", "-i", env_path,
                 "-f", "f32le", "-ar", str(config.ENVELOPE_RATE_HZ), "-ac", "1", "-i", gate_path,
                 "-filter_complex", graph, "-map", "[out]",
-                "-t", f"{dur:.6f}", "-c:a", "pcm_f32le", mixed_wav], dur, cb)
+                "-t", f"{dur:.6f}", "-c:a", "pcm_f32le", mixed_wav,
+                "-map", "[duckonly]", "-t", f"{dur:.6f}", "-c:a", "pcm_f32le", ducked_wav], dur, cb)
 
     # 9. Measure mix ---------------------------------------------------------
     cb = prog.stage("measure_m")
@@ -240,6 +251,15 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
     off = target_i - mix["I"]
     tol = config.FINAL_TOLERANCE_LU
     gain_db = 0.0 if abs(off) <= tol else off - tol * (1 if off > 0 else -1)
+    if gain_db > 0 and not config.FINAL_ALLOW_BOOST:
+        # Raising the whole mix would make the episode louder than the original
+        # everywhere outside the AD lines, undoing the ducking. Don't; warn.
+        w = (f"The mix is {off:.1f} LU quieter than the original episode (ducking removed "
+             f"loudness). It was not raised, so the episode outside AD lines stays identical to "
+             f"the original. Set FINAL_ALLOW_BOOST = True in config.py to raise it.")
+        warnings.append(w)
+        log(w)
+        gain_db = 0.0
     if mix["TP"] + gain_db <= config.TRUE_PEAK_DB:
         norm_type = "none (within tolerance)" if gain_db == 0 else "static gain"
         log(f"Mix is {-off:+.2f} LU from target (tolerance ±{tol}); final trim {gain_db:+.2f} dB")
@@ -261,17 +281,29 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         warnings.append(w)
         log(w)
 
+    # Ducked original WITHOUT AD, for checking the ducking on its own.
+    ducked_name = f"{out_basename}_ducked_original_no_AD.wav"
+    ducked_path = os.path.join(out, ducked_name)
+    # No final trim here: identical to the original everywhere except under AD.
+    run_ffmpeg(["-i", ducked_wav, "-c:a", codec, ducked_path], dur, None)
+
     # 11. Verify + level graph -------------------------------------------------
     cb = prog.stage("verify")
-    final = measure_levels(stereo_path, dur, cb)
-    final_grid = levels.centred_grid(final["t"], final["M"], dur)
+    final = measure_levels(stereo_path, dur, lambda f: cb(f * 0.6))
+    ducked = measure_levels(ducked_path, dur, lambda f: cb(0.6 + f * 0.4))
+    ducked_grid = levels.centred_grid(ducked["t"], ducked["M"], dur)
     log(f"Final mix: {final['I']:.1f} LUFS, true peak {final['TP']:.1f} dBTP")
+    # AD at its mixing level (measured AD + the gain applied), with gaps where
+    # the AD is silent (more than 25 LU below its own integrated loudness).
+    ad_raw = levels.centred_grid(ad["t"], ad["M"], dur)
+    ad_floor = ad["I"] - 25.0
+    ad_grid = [m + ad_gain_db if m > ad_floor else None for m in ad_raw]
     plot_name = f"{out_basename}_AD_mix_levels.svg"
-    levelplot.write_svg(os.path.join(out, plot_name), dur, orig_grid, final_grid,
-                        stats["ceiling"], stats["max_level"], stats["median"], speech)
+    levelplot.write_svg(os.path.join(out, plot_name), dur, orig_grid, ducked_grid, ad_grid,
+                        ad_target, duck_threshold, speech)
     viewer_name = f"{out_basename}_AD_mix_levels.html"
-    levelviewer.write_html(os.path.join(out, viewer_name), out_basename, dur, orig_grid, final_grid,
-                           stats["ceiling"], stats["max_level"], stats["median"], speech,
+    levelviewer.write_html(os.path.join(out, viewer_name), out_basename, dur, orig_grid,
+                           ducked_grid, ad_grid, ad_target, duck_threshold, speech,
                            levels.FRAME_S)
 
     # 12. Split into Left / Right mono files --------------------------------
@@ -292,7 +324,8 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         "original_lufs": round(orig["I"], 1),
         "original_true_peak": round(orig["TP"], 1),
         "episode_max_level": round(stats["max_level"], 1),
-        "ceiling": round(stats["ceiling"], 1),
+        "duck_threshold": round(duck_threshold, 1),
+        "duck_threshold": round(duck_threshold, 1),
         "episode_median": round(stats["median"], 1),
         "target_lufs": round(target_i, 1),
         "final_lufs": round(final["I"], 1),
@@ -308,9 +341,9 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         "mean_reduction_db": round(duck_stats["mean_reduction_db"], 1),
         "max_reduction_db": round(duck_stats["max_reduction_db"], 1),
         "settings": {
-            "ceiling_percentile": config.CEILING_PERCENTILE,
-            "ceiling_below_db": config.CEILING_BELOW_DB,
             "max_reduction_db": config.MAX_REDUCTION_DB,
+            "min_separation_db": config.MIN_SEPARATION_DB,
+            "min_duck_db": config.MIN_DUCK_DB,
             "lookahead_ms": config.LOOKAHEAD_MS, "gain_smooth_ms": config.GAIN_SMOOTH_MS,
             "attack_ms": config.ATTACK_MS, "release_ms": config.RELEASE_MS,
             "pre_roll_ms": config.PRE_ROLL_MS, "post_roll_ms": config.POST_ROLL_MS,
@@ -321,7 +354,8 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         },
         "warnings": warnings,
         "files": {"stereo": stereo_name, "left": left_name, "right": right_name,
-                  "plot": plot_name, "viewer": viewer_name},
+                  "plot": plot_name, "viewer": viewer_name,
+                  "ducked": ducked_name},
     }
     report_name = f"{out_basename}_AD_mix_report.json"
     with open(os.path.join(out, report_name), "w") as f:
@@ -329,9 +363,25 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
 
     zip_name = f"{out_basename}_AD_mix.zip"
     with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_STORED) as z:
-        for name in (stereo_name, left_name, right_name, viewer_name, plot_name, report_name):
+        for name in (stereo_name, left_name, right_name, ducked_name, viewer_name, plot_name, report_name):
             z.write(os.path.join(out, name), name)
     report["files"]["zip"] = zip_name
+    cb(1.0)
+
+    # 14. Upload to Google Drive (never fails the job) -----------------------
+    cb = prog.stage("drive")
+    report["drive_link"] = None
+    if config.DRIVE_ENABLED:
+        link, err = drive_upload.upload_outputs(
+            [os.path.join(out, n) for n in (stereo_name, left_name, right_name, ducked_name,
+                                            viewer_name, plot_name, report_name)],
+            job_name=out_basename, progress_cb=cb)
+        if link:
+            report["drive_link"] = link
+            log(f"Uploaded to Google Drive: {link}")
+        else:
+            warnings.append(f"{err} The files can still be downloaded below.")
+            log(err)
     cb(1.0)
 
     # Intermediates are large (float WAVs); remove them once done.

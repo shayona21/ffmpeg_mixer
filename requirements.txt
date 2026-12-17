@@ -1,2 +1,4 @@
 flask>=3.0
 gunicorn>=21.2
+google-api-python-client>=2.100
+google-auth>=2.20

@@ -92,10 +92,13 @@
   <!-- Done -->
   <section id="done" class="card hidden">
     <p class="done-title">Mix complete</p>
+    <a class="btn primary hidden" id="drive-link" target="_blank" rel="noopener"
+       style="margin-bottom:12px">Open in Google Drive</a>
     <div class="downloads">
       <a class="btn primary" id="dl-stereo">Stereo mix</a>
       <a class="btn secondary" id="dl-left">Left (mono)</a>
       <a class="btn secondary" id="dl-right">Right (mono)</a>
+      <a class="btn secondary" id="dl-ducked">Ducked original (no AD)</a>
       <a class="btn secondary" id="dl-viewer">Level graph (interactive)</a>
       <a class="btn secondary" id="dl-zip">All files (.zip)</a>
     </div>
@@ -181,14 +184,20 @@ function poll(jobId) {
 
 function renderDone(jobId, s) {
   const r = s.report;
-  ['stereo', 'left', 'right', 'viewer', 'zip'].forEach(k => $(`dl-${k}`).href = `/api/jobs/${jobId}/download/${k}`);
+  ['stereo', 'left', 'right', 'ducked', 'viewer', 'zip'].forEach(k => $(`dl-${k}`).href = `/api/jobs/${jobId}/download/${k}`);
   $('plot').src = `/api/jobs/${jobId}/viewer`;
+  if (r.drive_link) { $('drive-link').href = r.drive_link; $('drive-link').classList.remove('hidden'); }
+  else { $('drive-link').classList.add('hidden'); }
+  $('dl-stereo').classList.toggle('primary', !r.drive_link);
+  $('dl-stereo').classList.toggle('secondary', !!r.drive_link);
   const sgn = v => (v > 0 ? '+' : '') + v;
   $('summary').innerHTML =
     `<b>${r.sample_rate} Hz</b>, ${r.bit_depth}-bit WAV · ${fmtTime(r.duration_s)}<br>` +
     `Loudness: original <b>${r.original_lufs} LUFS</b> → final <b>${r.final_lufs} LUFS</b> ` +
     `(trim ${sgn(r.final_trim_db)} dB, true peak ${r.final_true_peak} dBTP)<br>` +
-    `Episode max level (P95) ${r.episode_max_level} LUFS → ceiling <b>${r.ceiling} LUFS</b> · median <b>${r.episode_median} LUFS</b><br>` +
+    `Episode median <b>${r.episode_median} LUFS</b> (AD level) · loudest moments (P95) ${r.episode_max_level} LUFS<br>` +
+    `Background limit under AD: <b>${r.duck_threshold} LUFS</b> (AD level − ${r.settings.min_separation_db} dB; ` +
+    `at least ${r.settings.min_duck_db} dB dip, at most ${r.settings.max_reduction_db} dB)<br>` +
     `AD: ${r.ad_original_lufs} → <b>${r.ad_target_lufs} LUFS</b> (${sgn(r.ad_gain_db)} dB) · ${r.ad_segments} lines<br>` +
     `Background reduction while AD plays: average <b>${r.mean_reduction_db} dB</b>, deepest ${r.max_reduction_db} dB`;
   $('warnings').innerHTML = (r.warnings || []).map(w => `<div class="warn">${escapeHtml(w)}</div>`).join('');

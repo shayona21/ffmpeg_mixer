@@ -62,33 +62,34 @@ def episode_stats(momentary, gate_lufs, ceiling_pct, ceiling_below_db):
     }
 
 
-def ceiling_gain_db(grid, ceiling, gate_lufs, max_reduction_db, lookahead_s, smooth_s):
+def ceiling_gain_db(grid, ceiling, gate_lufs, max_reduction_db, lookahead_s, smooth_s,
+                    min_duck_db=0.0):
     """
-    Gain (dB, <= 0) that would bring each moment of the original down to the
-    ceiling. Moments at or below the ceiling get 0 dB (unchanged).
+    Gain (dB, <= 0) for the original while AD plays. Each moment louder than
+    the ceiling is brought down to it; every moment also gets at least
+    min_duck_db of reduction, so there is always an audible dip under the AD.
+    Never more than max_reduction_db.
 
-    Shaped so it sounds seamless:
-      1. lookahead: rolling minimum over +/- lookahead, so the reduction is
-         already in place when a loud moment starts and lingers after it
-         (offline processing, so we can look into the future);
+    Shaped so it sounds seamless and still reaches full depth:
+      1. hold: rolling minimum over +/- (lookahead + half the smoothing window),
+         so the reduction is in place before a loud moment starts (offline,
+         so we can look ahead) and survives step 2 at full depth;
       2. smoothing: moving average, so the gain glides instead of stepping.
     """
     raw = []
     for m in grid:
-        if m <= gate_lufs:
-            raw.append(0.0)
-        else:
-            raw.append(max(-max_reduction_db, min(0.0, ceiling - m)))
+        g = -min_duck_db if m <= gate_lufs else min(-min_duck_db, ceiling - m)
+        raw.append(max(-max_reduction_db, g))
 
     n = len(raw)
-    la = max(0, int(round(lookahead_s / FRAME_S)))
-    if la:
-        held = [min(raw[max(0, i - la): i + la + 1]) for i in range(n)]
+    sm = max(1, int(round(smooth_s / FRAME_S)))
+    half = sm // 2
+    hold = max(0, int(round(lookahead_s / FRAME_S))) + half
+    if hold:
+        held = [min(raw[max(0, i - hold): i + hold + 1]) for i in range(n)]
     else:
         held = raw
 
-    sm = max(1, int(round(smooth_s / FRAME_S)))
-    half = sm // 2
     prefix = [0.0]
     for g in held:
         prefix.append(prefix[-1] + g)
