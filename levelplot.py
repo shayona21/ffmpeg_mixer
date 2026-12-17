@@ -4,8 +4,8 @@ with the ceiling, the median (AD target) and the AD lines marked.
 Writes a self-contained SVG (no plotting libraries needed).
 """
 
-W, H = 1000, 340
-L, R, T, B = 56, 16, 34, 44           # plot margins
+W, H = 1040, 420
+L, R, T, B = 76, 36, 30, 104          # plot margins (white border; key at bottom)
 Y_MIN = -60.0
 
 
@@ -54,7 +54,7 @@ def write_svg(path, duration, orig_grid, final_grid, ceiling, max_level, median,
     # AD lines
     for s, e in speech:
         parts.append(f'<rect x="{x(s):.1f}" y="{T}" width="{max(0.8, x(e) - x(s)):.1f}" '
-                     f'height="{ph}" fill="#7F77DD" opacity="0.13"/>')
+                     f'height="{ph}" fill="#7c3aed" opacity="0.12"/>')
 
     # Grid + axis labels
     db = top_db
@@ -67,33 +67,39 @@ def write_svg(path, duration, orig_grid, final_grid, ceiling, max_level, median,
     for k in range(n_ticks + 1):
         t = duration * k / n_ticks
         parts.append(f'<text x="{x(t):.1f}" y="{H - B + 16}" text-anchor="middle" fill="#6b7385">{_fmt_time(t)}</text>')
-    parts.append(f'<text x="14" y="{T + ph / 2:.0f}" fill="#6b7385" '
-                 f'transform="rotate(-90 14 {T + ph / 2:.0f})" text-anchor="middle">LUFS (momentary)</text>')
+    parts.append(f'<text x="22" y="{T + ph / 2:.0f}" fill="#6b7385" '
+                 f'transform="rotate(-90 22 {T + ph / 2:.0f})" text-anchor="middle">LUFS (momentary)</text>')
 
     # Reference lines
-    for val, colour, dash, label in (
-            (max_level, "#9aa0ad", "2 3", f"max level (P95) {max_level:.1f}"),
-            (ceiling, "#1D9E75", "6 4", f"ceiling {ceiling:.1f}"),
-            (median, "#534AB7", "2 3", f"median / AD target {median:.1f}")):
+    refs = ((max_level, "#6b7280", "2 3", f"Max level (P95) {max_level:.1f} LUFS"),
+            (ceiling, "#15803d", "7 4", f"Ceiling {ceiling:.1f} LUFS"),
+            (median, "#7c3aed", "2 3", f"Median / AD target {median:.1f} LUFS"))
+    for val, colour, dash, _ in refs:
         parts.append(f'<line x1="{L}" x2="{W - R}" y1="{y(val):.1f}" y2="{y(val):.1f}" '
-                     f'stroke="{colour}" stroke-width="1.2" stroke-dasharray="{dash}"/>')
-        parts.append(f'<text x="{W - R - 4}" y="{y(val) - 4:.1f}" text-anchor="end" fill="{colour}">{label}</text>')
+                     f'stroke="{colour}" stroke-width="1.4" stroke-dasharray="{dash}"/>')
 
-    # Curves
-    parts.append(f'<path d="{line_path(orig_grid)}" fill="none" stroke="#9aa0ad" stroke-width="1"/>')
-    parts.append(f'<path d="{line_path(final_grid)}" fill="none" stroke="#0F6E56" stroke-width="1.2" opacity="0.9"/>')
+    # Curves: original blue, final mix red
+    parts.append(f'<path d="{line_path(orig_grid)}" fill="none" stroke="#2563eb" stroke-width="1.1"/>')
+    parts.append(f'<path d="{line_path(final_grid)}" fill="none" stroke="#dc2626" stroke-width="1.2" opacity="0.9"/>')
 
-    # Legend
-    lx = L
-    for colour, label, kind in (("#9aa0ad", "Original episode", "line"),
-                                ("#0F6E56", "Final mix", "line"),
-                                ("#7F77DD", "AD playing", "box")):
-        if kind == "line":
-            parts.append(f'<line x1="{lx}" x2="{lx + 22}" y1="16" y2="16" stroke="{colour}" stroke-width="2"/>')
+    # Key, below the graph in two rows
+    items = [("#2563eb", "Original episode", "line", None),
+             ("#dc2626", "Final mix", "line", None),
+             ("#7c3aed", "AD playing", "box", None)] + \
+            [(c, lbl, "ref", d) for _, c, d, lbl in refs]
+    kx, ky = L, H - B + 50
+    for n, (colour, label, kind, dash) in enumerate(items):
+        if n == 3:
+            kx, ky = L, ky + 24
+        if kind == "box":
+            parts.append(f'<rect x="{kx}" y="{ky - 9}" width="24" height="12" fill="{colour}" opacity="0.18" '
+                         f'stroke="{colour}" stroke-opacity="0.5"/>')
         else:
-            parts.append(f'<rect x="{lx}" y="10" width="22" height="12" fill="{colour}" opacity="0.25"/>')
-        parts.append(f'<text x="{lx + 28}" y="20" fill="#1d2330">{label}</text>')
-        lx += 28 + 7 * len(label) + 24
+            extra = f' stroke-dasharray="{dash}"' if dash else ""
+            parts.append(f'<line x1="{kx}" x2="{kx + 24}" y1="{ky - 3}" y2="{ky - 3}" stroke="{colour}" '
+                         f'stroke-width="2.5"{extra}/>')
+        parts.append(f'<text x="{kx + 32}" y="{ky + 1}" fill="#1d2330" font-size="12">{label}</text>')
+        kx += 32 + 7 * len(label) + 36
 
     parts.append(f'<rect x="{L}" y="{T}" width="{pw}" height="{ph}" fill="none" stroke="#d5d9e2"/>')
     parts.append("</svg>")

@@ -148,16 +148,17 @@ def download(job_id, kind):
                                as_attachment=True)
 
 
-@app.route("/api/jobs/<job_id>/plot")
-def plot(job_id):
+@app.route("/api/jobs/<job_id>/viewer")
+def viewer(job_id):
+    """Interactive level graph, shown inline on the results page."""
     status = _read_status(job_id)
     if status.get("state") != "done":
         abort(404)
-    name = (status["report"]["files"] or {}).get("plot")
+    name = (status["report"]["files"] or {}).get("viewer")
     if not name:
         abort(404)
     return send_from_directory(os.path.join(_job_dir(job_id), "output"), name,
-                               mimetype="image/svg+xml")
+                               mimetype="text/html")
 
 
 @app.errorhandler(413)

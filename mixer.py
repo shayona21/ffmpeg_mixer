@@ -15,6 +15,7 @@ from array import array
 import config
 import envelope
 import levelplot
+import levelviewer
 import levels
 from ffmpeg_utils import (FFmpegError, ffprobe_audio, measure_loudness, measure_levels,
                           detect_silences, run_ffmpeg, parse_loudnorm_json)
@@ -268,6 +269,10 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
     plot_name = f"{out_basename}_AD_mix_levels.svg"
     levelplot.write_svg(os.path.join(out, plot_name), dur, orig_grid, final_grid,
                         stats["ceiling"], stats["max_level"], stats["median"], speech)
+    viewer_name = f"{out_basename}_AD_mix_levels.html"
+    levelviewer.write_html(os.path.join(out, viewer_name), out_basename, dur, orig_grid, final_grid,
+                           stats["ceiling"], stats["max_level"], stats["median"], speech,
+                           levels.FRAME_S)
 
     # 12. Split into Left / Right mono files --------------------------------
     cb = prog.stage("split")
@@ -316,7 +321,7 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         },
         "warnings": warnings,
         "files": {"stereo": stereo_name, "left": left_name, "right": right_name,
-                  "plot": plot_name},
+                  "plot": plot_name, "viewer": viewer_name},
     }
     report_name = f"{out_basename}_AD_mix_report.json"
     with open(os.path.join(out, report_name), "w") as f:
@@ -324,7 +329,7 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
 
     zip_name = f"{out_basename}_AD_mix.zip"
     with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_STORED) as z:
-        for name in (stereo_name, left_name, right_name, plot_name, report_name):
+        for name in (stereo_name, left_name, right_name, viewer_name, plot_name, report_name):
             z.write(os.path.join(out, name), name)
     report["files"]["zip"] = zip_name
     cb(1.0)

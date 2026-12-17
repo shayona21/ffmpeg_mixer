@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AD Mixer · Zibanka</title>
+<title>AD Mixer - Zibanka Tools</title>
 <style>
   :root {
     --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #6b7385;
@@ -17,11 +17,8 @@
            background: var(--card); border-bottom: 1px solid var(--border); }
   .logo-slot { width: 140px; height: 40px; display: flex; align-items: center; }
   .logo-slot img { max-height: 40px; max-width: 140px; }
-  .logo-placeholder { width: 140px; height: 40px; border: 1px dashed var(--border);
-                      border-radius: 6px; display: flex; align-items: center; justify-content: center;
-                      color: var(--muted); font-size: 12px; }
   header h1 { font-size: 18px; font-weight: 600; margin: 0; }
-  main { max-width: 860px; margin: 40px auto; padding: 0 20px; }
+  main { max-width: 1100px; margin: 40px auto; padding: 0 20px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
           padding: 24px; }
   .sub { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
@@ -57,8 +54,7 @@
 <body>
 <header>
   <div class="logo-slot">
-    <img src="{{ url_for('static', filename='zibanka_logo.jpeg') }}" alt="Zibanka"
-         onerror="this.parentNode.innerHTML='<div class=&quot;logo-placeholder&quot;>Logo</div>'">
+    <img src="{{ url_for('static', filename='zibanka_logo.jpeg') }}" alt="Zibanka">
   </div>
   <h1>AD Mixer</h1>
 </header>
@@ -100,10 +96,10 @@
       <a class="btn primary" id="dl-stereo">Stereo mix</a>
       <a class="btn secondary" id="dl-left">Left (mono)</a>
       <a class="btn secondary" id="dl-right">Right (mono)</a>
-      <a class="btn secondary" id="dl-plot">Level graph</a>
+      <a class="btn secondary" id="dl-viewer">Level graph (interactive)</a>
       <a class="btn secondary" id="dl-zip">All files (.zip)</a>
     </div>
-    <img id="plot" alt="Loudness over time" style="width:100%;border:1px solid var(--border);border-radius:8px;margin-bottom:14px">
+    <iframe id="plot" title="Loudness over time" style="width:100%;height:520px;border:1px solid var(--border);border-radius:8px;margin-bottom:14px;display:block"></iframe>
     <div class="summary" id="summary"></div>
     <div id="warnings"></div>
     <details><summary>Processing log</summary><pre id="log"></pre></details>
@@ -185,8 +181,8 @@ function poll(jobId) {
 
 function renderDone(jobId, s) {
   const r = s.report;
-  ['stereo', 'left', 'right', 'plot', 'zip'].forEach(k => $(`dl-${k}`).href = `/api/jobs/${jobId}/download/${k}`);
-  $('plot').src = `/api/jobs/${jobId}/plot`;
+  ['stereo', 'left', 'right', 'viewer', 'zip'].forEach(k => $(`dl-${k}`).href = `/api/jobs/${jobId}/download/${k}`);
+  $('plot').src = `/api/jobs/${jobId}/viewer`;
   const sgn = v => (v > 0 ? '+' : '') + v;
   $('summary').innerHTML =
     `<b>${r.sample_rate} Hz</b>, ${r.bit_depth}-bit WAV · ${fmtTime(r.duration_s)}<br>` +
