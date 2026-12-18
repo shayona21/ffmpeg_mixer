@@ -11,6 +11,7 @@ import uuid
 
 from flask import Flask, abort, jsonify, render_template, request, send_from_directory
 
+import ad_inputs
 import config
 import mixer
 
@@ -60,7 +61,7 @@ def _safe_name(filename):
     return stem or "episode"
 
 
-def _run_job(job_dir, orig_path, ad_path, basename):
+def _run_job(job_dir, orig_path, ad_paths, basename):
     status = {"state": "queued", "stage": "Waiting for a free slot", "progress": 0,
               "log": [], "report": None, "error": None, "started": time.time()}
     _write_status(job_dir, status)
@@ -76,7 +77,7 @@ def _run_job(job_dir, orig_path, ad_path, basename):
     with _job_slots:
         try:
             status["state"] = "running"
-            report = mixer.run(job_dir, orig_path, ad_path, basename, on_progress, log)
+            report = mixer.run(job_dir, orig_path, ad_paths, basename, on_progress, log)
             status.update(state="done", stage="Done", progress=100, report=report)
         except mixer.MixError as e:
             status.update(state="error", error=str(e))
@@ -102,31 +103,32 @@ def index():
 @app.route("/api/jobs", methods=["POST"])
 def create_job():
     original = request.files.get("original")
-    ad = request.files.get("ad")
-    if not original or not original.filename or not ad or not ad.filename:
-        return jsonify(error="Please upload both the original episode audio and the AD audio file."), 400
+    ad_files = request.files.getlist("ad")
+    if not original or not original.filename or not any(f and f.filename for f in ad_files):
+        return jsonify(error="Please upload both the original episode audio and the AD audio "
+                             "(the AD tool's ZIP or its audio files)."), 400
 
     o_ext = os.path.splitext(original.filename)[1].lower()
-    a_ext = os.path.splitext(ad.filename)[1].lower()
     if o_ext not in config.ALLOWED_AUDIO_EXT:
         return jsonify(error=f"Unsupported episode audio type '{o_ext}'."), 400
-    if a_ext not in config.ALLOWED_AUDIO_EXT:
-        return jsonify(error=f"Unsupported AD audio type '{a_ext}'."), 400
 
     _cleanup_old_jobs()
     job_id = uuid.uuid4().hex
     job_dir = os.path.join(config.JOBS_DIR, job_id)
     in_dir = os.path.join(job_dir, "input")
     os.makedirs(in_dir)
+    try:
+        ad_paths = ad_inputs.save_ad_uploads(ad_files, in_dir)
+    except ad_inputs.AdInputError as e:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        return jsonify(error=str(e)), 400
     orig_path = os.path.join(in_dir, "episode" + o_ext)
-    ad_path = os.path.join(in_dir, "ad" + a_ext)
     original.save(orig_path)
-    ad.save(ad_path)
 
     basename = _safe_name(original.filename)
     _write_status(job_dir, {"state": "queued", "stage": "Queued", "progress": 0,
                             "log": [], "report": None, "error": None})
-    threading.Thread(target=_run_job, args=(job_dir, orig_path, ad_path, basename),
+    threading.Thread(target=_run_job, args=(job_dir, orig_path, ad_paths, basename),
                      daemon=True).start()
     return jsonify(job_id=job_id)
 

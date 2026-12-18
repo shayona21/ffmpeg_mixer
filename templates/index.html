@@ -22,13 +22,42 @@
   .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
           padding: 24px; }
   .sub { color: var(--muted); font-size: 14px; margin: 0 0 20px; }
-  .drop { display: block; border: 1.5px dashed var(--border); border-radius: var(--radius);
-          padding: 18px; margin-bottom: 14px; cursor: pointer; transition: border-color .15s, background .15s; }
-  .drop:hover, .drop.drag { border-color: var(--accent); background: var(--accent-soft); }
+  .step { margin-bottom: 18px; }
+  .step-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+  .step-num { width: 22px; height: 22px; border-radius: 50%; background: var(--accent-soft); color: var(--accent);
+              font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
+              flex: none; align-self: center; }
+  .step.ok .step-num { background: #e6f4ea; color: var(--ok); }
+  .step-title { font-weight: 600; font-size: 15px; }
+  .step-hint { color: var(--muted); font-size: 13px; }
+  .drop { border: 1.5px dashed #cfd5e1; border-radius: var(--radius); padding: 22px; text-align: center;
+          cursor: pointer; color: var(--muted); font-size: 14px; transition: border-color .15s, background .15s; }
+  .drop:hover, .drop.drag, .drop:focus-visible { border-color: var(--accent); background: var(--accent-soft);
+                                                 color: var(--accent); outline: none; }
+  .drop b { color: var(--accent); font-weight: 600; }
+  .drop.compact { padding: 10px; font-size: 13px; margin-top: 8px; }
   .drop input { display: none; }
-  .drop .label { font-weight: 600; font-size: 14px; }
-  .drop .file { color: var(--muted); font-size: 13px; margin-top: 4px; word-break: break-all; }
-  .drop.has-file .file { color: var(--text); }
+  .items { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  .item { display: flex; align-items: center; gap: 10px; padding: 10px 12px; font-size: 14px;
+          border-top: 1px solid var(--border); }
+  .item:first-child { border-top: 0; }
+  .item.inner { padding: 7px 12px 7px 34px; font-size: 13px; background: #fafbfc; }
+  .item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .size { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .role { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; white-space: nowrap;
+          background: #eef0f4; color: #4a5263; }
+  .role.main { background: #e7f0ff; color: #1d4ed8; }
+  .role.ov { background: #f1ebff; color: #6d28d9; }
+  .role.zip { background: #fff3e0; color: #b45309; }
+  .rm { background: none; border: 0; padding: 4px 8px; font-size: 18px; line-height: 1; color: var(--muted);
+        cursor: pointer; border-radius: 6px; font-weight: 400; }
+  .rm:hover { background: #fdecec; color: var(--err); }
+  .note { font-size: 13px; margin-top: 8px; display: flex; gap: 6px; align-items: center; }
+  .note.ok { color: var(--ok); }
+  .note.err { color: var(--err); }
+  .note.info { color: var(--muted); }
+  .actions { display: flex; justify-content: flex-end; align-items: center; gap: 14px; margin-top: 6px; }
+  .actions .why { color: var(--muted); font-size: 13px; }
   button, .btn { appearance: none; border: 0; border-radius: 8px; padding: 11px 18px; font-size: 14px;
                  font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; }
   .primary { background: var(--accent); color: #fff; }
@@ -64,18 +93,27 @@
   <section id="upload" class="card">
     <p class="sub">Mixes the audio description into the episode audio, ducking the original while AD plays,
       and normalises loudness to match the original episode.</p>
-    <label class="drop" id="drop-original">
-      <input type="file" id="original" accept="{{ audio_ext }}">
-      <div class="label">1. Original episode audio</div>
-      <div class="file">Click or drop the original episode audio (stereo)</div>
-    </label>
-    <label class="drop" id="drop-ad">
-      <input type="file" id="ad" accept="{{ audio_ext }}">
-      <div class="label">2. AD audio</div>
-      <div class="file">Click or drop the final AD track (aligned to the episode)</div>
-    </label>
-    <div class="row">
-      <span></span>
+
+    <div class="step" id="step-original">
+      <div class="step-head"><span class="step-num">1</span><span class="step-title">Original episode audio</span>
+        <span class="step-hint">one stereo audio file</span></div>
+      <div id="original-list"></div>
+      <input type="file" id="original" accept="{{ audio_ext }}" hidden>
+      <div class="drop" id="drop-original" tabindex="0" role="button"><span class="drop-text"></span></div>
+      <div id="original-note"></div>
+    </div>
+
+    <div class="step" id="step-ad">
+      <div class="step-head"><span class="step-num">2</span><span class="step-title">AD audio</span>
+        <span class="step-hint">the AD tool's ZIP, or 1 to 3 audio files (main + overlap tracks)</span></div>
+      <div id="ad-list"></div>
+      <input type="file" id="ad" accept="{{ audio_ext }},.zip" multiple hidden>
+      <div class="drop" id="drop-ad" tabindex="0" role="button"><span class="drop-text"></span></div>
+      <div id="ad-note"></div>
+    </div>
+
+    <div class="actions">
+      <span class="why" id="why"></span>
       <button class="primary" id="start" disabled>Start mixing</button>
     </div>
     <div class="error hidden" id="upload-error"></div>
@@ -112,24 +150,169 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const files = { original: null, ad: null };
+const AUDIO_EXT = "{{ audio_ext }}".split(',');
+const MAX_AD = 3;
+const state = { original: null, ad: [] };   // ad: [{file, zip: bool, entries: [names] | null}]
 let pollTimer = null;
 
-function bindDrop(dropId, inputId, key) {
-  const drop = $(dropId), input = $(inputId);
-  const set = f => {
-    files[key] = f;
-    drop.classList.toggle('has-file', !!f);
-    drop.querySelector('.file').textContent = f ? `${f.name} · ${(f.size / 1048576).toFixed(1)} MB` : '';
-    $('start').disabled = !(files.original && files.ad);
-  };
-  input.addEventListener('change', () => set(input.files[0] || null));
-  ['dragenter', 'dragover'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('drag'); }));
-  ['dragleave', 'drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('drag'); }));
-  drop.addEventListener('drop', ev => { if (ev.dataTransfer.files[0]) set(ev.dataTransfer.files[0]); });
+const ext = n => (n.match(/\.[^.\/]+$/) || [''])[0].toLowerCase();
+const isAudioName = n => AUDIO_EXT.includes(ext(n));
+const isZip = f => ext(f.name) === '.zip';
+const size = b => b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : (b / 1048576).toFixed(1) + ' MB';
+
+// Track role from the file name, matching the server's ordering:
+// *_main first, then *_overlap_1, *_overlap_2, then anything else.
+function role(name) {
+  const stem = name.split('/').pop().replace(/\.[^.]+$/, '').toLowerCase();
+  if (stem === 'main' || stem.endsWith('_main')) return { order: 0, label: 'Main', cls: 'main' };
+  const m = stem.match(/overlap[_\- ]?(\d+)$/);
+  if (m) return { order: +m[1], label: 'Overlap ' + m[1], cls: 'ov' };
+  return { order: 99, label: 'Track', cls: '' };
 }
-bindDrop('drop-original', 'original', 'original');
-bindDrop('drop-ad', 'ad', 'ad');
+const byRole = (a, b) => role(a).order - role(b).order || a.localeCompare(b);
+
+// List the files inside a ZIP without uploading it: read the central directory.
+async function zipEntries(file) {
+  try {
+    const tailSize = Math.min(file.size, 65557);
+    const tail = new DataView(await file.slice(file.size - tailSize).arrayBuffer());
+    let eocd = -1;
+    for (let i = tailSize - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) return null;
+    const cdSize = tail.getUint32(eocd + 12, true), cdOff = tail.getUint32(eocd + 16, true);
+    if (cdOff === 0xFFFFFFFF || cdSize === 0xFFFFFFFF) return null;          // ZIP64: checked on upload
+    const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer());
+    const names = [], dec = new TextDecoder();
+    for (let p = 0; p + 46 <= cd.byteLength && cd.getUint32(p, true) === 0x02014b50;) {
+      const nl = cd.getUint16(p + 28, true), xl = cd.getUint16(p + 30, true), cl = cd.getUint16(p + 32, true);
+      names.push(dec.decode(new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nl)));
+      p += 46 + nl + xl + cl;
+    }
+    return names.filter(n => !n.endsWith('/') && !n.startsWith('__MACOSX/') &&
+                             !n.split('/').pop().startsWith('.') && isAudioName(n)).sort(byRole);
+  } catch (_) { return null; }
+}
+
+// ---- adding / removing ----
+function setOriginal(list) {
+  const f = Array.from(list).find(Boolean);
+  if (!f) return;
+  if (!isAudioName(f.name)) { flash('original-note', `${f.name}: not a supported audio file.`); return; }
+  state.original = f; render();
+}
+
+async function addAd(list) {
+  const incoming = Array.from(list);
+  const zips = incoming.filter(isZip), audio = incoming.filter(f => isAudioName(f.name));
+  const rejected = incoming.filter(f => !isZip(f) && !isAudioName(f.name)).map(f => f.name);
+  if (zips.length) {                       // a ZIP replaces everything else
+    const z = zips[0];
+    state.ad = [{ file: z, zip: true, entries: undefined }];
+    render();
+    state.ad[0].entries = await zipEntries(z);
+    if (zips.length > 1 || audio.length) flash('ad-note', 'Using only the ZIP. Add either one ZIP or the audio files.');
+  } else if (audio.length) {
+    if (state.ad.some(x => x.zip)) state.ad = [];          // audio files replace a ZIP
+    for (const f of audio)
+      if (!state.ad.some(x => x.file.name === f.name && x.file.size === f.size)) state.ad.push({ file: f, zip: false });
+    state.ad.sort((a, b) => byRole(a.file.name, b.file.name));
+  }
+  render();
+  if (rejected.length) flash('ad-note', `Skipped (not audio): ${rejected.join(', ')}`);
+}
+
+function removeAd(i) { state.ad.splice(i, 1); render(); }
+function removeOriginal() { state.original = null; render(); }
+
+// ---- validation ----
+function adStatus() {
+  if (!state.ad.length) return { ok: false, why: 'Add the AD audio' };
+  const z = state.ad.find(x => x.zip);
+  if (z) {
+    if (z.entries === undefined) return { ok: false, why: 'Reading the ZIP…', cls: 'info', msg: 'Reading the ZIP…' };
+    if (z.entries === null) return { ok: true, cls: 'info',
+      msg: "Couldn't list this ZIP's contents here; they'll be checked when you start." };
+    const n = z.entries.length;
+    if (!n) return { ok: false, why: 'The ZIP has no audio', cls: 'err', msg: 'This ZIP has no audio files in it.' };
+    if (n > MAX_AD) return { ok: false, why: 'Too many AD tracks', cls: 'err',
+      msg: `This ZIP holds ${n} audio files; at most ${MAX_AD} can be mixed.` };
+    return { ok: true, cls: 'ok', msg: n === 1 ? '✓ 1 AD track found in the ZIP'
+                                             : `✓ ${n} AD tracks found; they'll be combined into one AD track` };
+  }
+  const n = state.ad.length;
+  if (n > MAX_AD) return { ok: false, why: 'Too many AD tracks', cls: 'err',
+    msg: `${n} files added; at most ${MAX_AD} (main + 2 overlap tracks). Remove ${n - MAX_AD}.` };
+  return { ok: true, cls: 'ok', msg: n === 1 ? '✓ 1 AD track' : `✓ ${n} AD tracks; they'll be combined into one AD track` };
+}
+
+// ---- rendering ----
+function rowHtml(r, name, sz, onRemove, sub) {
+  return `<div class="item${sub ? ' inner' : ''}"><span class="role ${r.cls}">${r.label}</span>` +
+         `<span class="name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>` +
+         (sz ? `<span class="size">${sz}</span>` : '') +
+         (onRemove ? `<button class="rm" title="Remove" aria-label="Remove ${escapeHtml(name)}" onclick="${onRemove}">×</button>` : '') +
+         `</div>`;
+}
+
+function render() {
+  // Episode
+  const o = state.original;
+  $('original-list').innerHTML = o
+    ? `<div class="items">${rowHtml({ label: 'Episode', cls: 'main' }, o.name, size(o.size), 'removeOriginal()')}</div>` : '';
+  $('drop-original').classList.toggle('compact', !!o);
+  $('drop-original').querySelector('.drop-text').innerHTML =
+    o ? 'Replace: drop another file, or <b>browse</b>' : 'Drop the episode audio here, or <b>browse</b>';
+  $('step-original').classList.toggle('ok', !!o);
+
+  // AD
+  const st = adStatus();
+  let html = '';
+  if (state.ad.length) {
+    html = '<div class="items">' + state.ad.map((x, i) => {
+      if (!x.zip) return rowHtml(role(x.file.name), x.file.name, size(x.file.size), `removeAd(${i})`);
+      let h = rowHtml({ label: 'ZIP', cls: 'zip' }, x.file.name, size(x.file.size), `removeAd(${i})`);
+      if (x.entries) h += x.entries.map(n => rowHtml(role(n), n.split('/').pop(), '', null, true)).join('');
+      return h;
+    }).join('') + '</div>';
+  }
+  $('ad-list').innerHTML = html;
+  const hasZip = state.ad.some(x => x.zip);
+  $('drop-ad').classList.toggle('compact', state.ad.length > 0);
+  $('drop-ad').querySelector('.drop-text').innerHTML =
+    (!state.ad.length ? 'Drop the AD ZIP or AD audio files here, or <b>browse</b>'
+     : hasZip ? 'Use other files instead: drop audio files or another ZIP, or <b>browse</b>'
+     : state.ad.length < MAX_AD ? 'Add another track (e.g. an overlap track): drop it here, or <b>browse</b>'
+     : 'All 3 tracks added. To swap one, remove it (×) and drop the new file here');
+  $('ad-note').innerHTML = st.msg ? `<div class="note ${st.cls}">${escapeHtml(st.msg)}</div>` : '';
+  $('step-ad').classList.toggle('ok', st.ok);
+
+  // Start button
+  const ready = !!o && st.ok;
+  $('start').disabled = !ready;
+  $('why').textContent = ready ? '' : (!o ? 'Add the episode audio' : st.why || '');
+}
+
+function flash(id, msg) {
+  $(id).insertAdjacentHTML('beforeend', `<div class="note err">${escapeHtml(msg)}</div>`);
+}
+
+// Clear the input after reading it, so the same file can be picked again after removing it.
+$('original').addEventListener('change', e => { setOriginal(e.target.files); e.target.value = ''; });
+$('ad').addEventListener('change', e => { addAd(e.target.files); e.target.value = ''; });
+
+function bindDrop(dropId, inputId, handler) {
+  const drop = $(dropId);
+  drop.addEventListener('click', () => $(inputId).click());
+  drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $(inputId).click(); } });
+  ['dragenter', 'dragover'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove('drag'); }));
+  drop.addEventListener('drop', e => { if (e.dataTransfer.files.length) handler(e.dataTransfer.files); });
+}
+bindDrop('drop-original', 'original', setOriginal);
+bindDrop('drop-ad', 'ad', addAd);
+// Dropping a file anywhere else on the page shouldn't open it in the browser.
+['dragover', 'drop'].forEach(t => window.addEventListener(t, e => e.preventDefault()));
+render();
 
 function show(section) {
   ['upload', 'progress', 'done'].forEach(s => $(s).classList.toggle('hidden', s !== section));
@@ -149,8 +332,8 @@ function fail(msg) {
 $('start').addEventListener('click', () => {
   $('upload-error').classList.add('hidden');
   const fd = new FormData();
-  fd.append('original', files.original);
-  fd.append('ad', files.ad);
+  fd.append('original', state.original);
+  state.ad.forEach(x => fd.append('ad', x.file));
   show('progress');
   setProgress('Uploading files', 0);
 
@@ -198,7 +381,8 @@ function renderDone(jobId, s) {
     `Episode median <b>${r.episode_median} LUFS</b> (AD level) · loudest moments (P95) ${r.episode_max_level} LUFS<br>` +
     `Background limit under AD: <b>${r.duck_threshold} LUFS</b> (AD level − ${r.settings.min_separation_db} dB; ` +
     `at least ${r.settings.min_duck_db} dB dip, at most ${r.settings.max_reduction_db} dB)<br>` +
-    `AD: ${r.ad_original_lufs} → <b>${r.ad_target_lufs} LUFS</b> (${sgn(r.ad_gain_db)} dB) · ${r.ad_segments} lines<br>` +
+    `AD (${(r.ad_files || []).length > 1 ? r.ad_files.length + ' tracks combined: ' + r.ad_files.map(escapeHtml).join(', ') : escapeHtml((r.ad_files || [''])[0])}): ` +
+    `${r.ad_original_lufs} → <b>${r.ad_target_lufs} LUFS</b> (${sgn(r.ad_gain_db)} dB) · ${r.ad_segments} lines<br>` +
     `Background reduction while AD plays: average <b>${r.mean_reduction_db} dB</b>, deepest ${r.max_reduction_db} dB`;
   $('warnings').innerHTML = (r.warnings || []).map(w => `<div class="warn">${escapeHtml(w)}</div>`).join('');
   $('log').textContent = (s.log || []).join('\n');
@@ -213,14 +397,10 @@ function escapeHtml(t) { const d = document.createElement('div'); d.textContent 
 
 function resetUI() {
   clearInterval(pollTimer);
-  files.original = files.ad = null;
-  $('original').value = ''; $('ad').value = '';
-  document.querySelectorAll('.drop').forEach(d => d.classList.remove('has-file'));
-  $('drop-original').querySelector('.file').textContent = 'Click or drop the original episode audio (stereo)';
-  $('drop-ad').querySelector('.file').textContent = 'Click or drop the final AD track (aligned to the episode)';
-  $('start').disabled = true;
+  state.original = null; state.ad = [];
   $('job-error').classList.add('hidden');
   $('retry-row').classList.add('hidden');
+  render();
   show('upload');
 }
 </script>

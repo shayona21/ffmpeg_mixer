@@ -19,6 +19,7 @@ MAX_CONCURRENT_JOBS = 1            # FFmpeg jobs running at once (per process)
 JOB_TTL_HOURS = 24                 # job folders older than this are deleted
 
 ALLOWED_AUDIO_EXT = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".aif", ".aiff"}
+MAX_AD_FILES = 3                   # AD tool output: main + up to 2 overlap tracks
 
 # ---------------------------------------------------------------------------
 # AD clean-up: click removal (FFmpeg adeclick)

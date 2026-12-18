@@ -12,6 +12,7 @@ import os
 import zipfile
 from array import array
 
+import ad_inputs
 import config
 import drive_upload
 import envelope
@@ -79,8 +80,14 @@ def _declick_filter():
             f":a={config.DECLICK_AR_ORDER}:t={config.DECLICK_THRESHOLD}:b={config.DECLICK_BURST}")
 
 
-def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
-    """Run the full mix. Returns a report dict with output file names."""
+def run(job_dir, orig_path, ad_paths, out_basename, on_progress, log):
+    """
+    Run the full mix. ad_paths is one path or a list of 1-3 AD tracks
+    (main + overlap tracks from the AD tool); they are summed into one AD track.
+    Returns a report dict with output file names.
+    """
+    if isinstance(ad_paths, str):
+        ad_paths = [ad_paths]
     work = os.path.join(job_dir, "work")
     out = os.path.join(job_dir, "output")
     os.makedirs(work, exist_ok=True)
@@ -94,23 +101,30 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         v = ffprobe_audio(orig_path, 0)
     except FFmpegError as e:
         raise MixError(f"Could not read the original episode audio file: {e}")
-    try:
-        a = ffprobe_audio(ad_path, 0)
-    except FFmpegError as e:
-        raise MixError(f"Could not read the AD audio file: {e}")
+    ad_info = []
+    for p in ad_paths:
+        try:
+            ad_info.append(ffprobe_audio(p, 0))
+        except FFmpegError as e:
+            raise MixError(f"Could not read the AD audio file {ad_inputs.track_label(p)}: {e}")
 
     sr, dur = v["sample_rate"], v["duration"]
     log(f"Episode audio: {v['codec']}, {sr} Hz, {v['channels']} ch, {dur:.2f} s")
-    log(f"AD audio: {a['codec']}, {a['sample_rate']} Hz, {a['channels']} ch, {a['duration']:.2f} s")
-
     if v["channels"] != 2:
         raise MixError(f"Episode audio has {v['channels']} channels. Only stereo is supported for now.")
-    # The AD is always conformed to the episode length: a longer AD is trimmed
-    # at the end, a shorter one is padded with silence (see step 4).
-    if a["duration"] > dur:
-        log(f"AD is {a['duration'] - dur:.1f} s longer than the episode; trimming the end to match.")
-    elif a["duration"] < dur:
-        log(f"AD is {dur - a['duration']:.1f} s shorter than the episode; padding with silence at the end.")
+
+    # Every AD track is conformed to the episode length: a longer one is
+    # trimmed at the end, a shorter one padded with silence (see step 4).
+    for p, a in zip(ad_paths, ad_info):
+        note = ""
+        if a["duration"] > dur + 0.05:
+            note = f"; {a['duration'] - dur:.1f} s longer than the episode, end trimmed"
+        elif a["duration"] < dur - 0.05:
+            note = f"; {dur - a['duration']:.1f} s shorter, padded with silence"
+        log(f"AD track {ad_inputs.track_label(p)}: {a['codec']}, {a['sample_rate']} Hz, "
+            f"{a['channels']} ch, {a['duration']:.2f} s{note}")
+    if len(ad_paths) > 1:
+        log(f"{len(ad_paths)} AD tracks will be added together into one AD track.")
     cb(1.0)
 
     # 2. Decode original audio (float, native sample rate) -----------------
@@ -141,20 +155,32 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         target_i = float(config.LOUDNESS_TARGET)
     target_i = max(-70.0, min(-5.0, target_i))
 
-    # 4. Clean AD: resample, remove clicks, centre in stereo, pad/trim ------
+    # 4. Clean AD and combine its tracks into one --------------------------
+    # Each track: resample, remove clicks, centre in stereo, pad. Then the
+    # tracks are summed (amix without normalisation, i.e. a plain sum: they
+    # don't overlap, so nothing is attenuated) and cut to the episode length.
     cb = prog.stage("conform")
     ad_wav = os.path.join(work, "ad.wav")
-    if a["channels"] == 1:
-        chan = "pan=stereo|c0=c0|c1=c0"          # mono AD -> centre, equal in L and R
-    elif a["channels"] == 2:
-        chan = "anull"
+    inputs, chains, labels = [], [], []
+    for n, (p, a) in enumerate(zip(ad_paths, ad_info)):
+        if a["channels"] == 1:
+            chan = "pan=stereo|c0=c0|c1=c0"          # mono AD -> centre, equal in L and R
+        elif a["channels"] == 2:
+            chan = "anull"
+        else:
+            chan = "pan=stereo|c0=FL|c1=FR"
+            warnings.append(f"AD file {ad_inputs.track_label(p)} has {a['channels']} channels; "
+                            f"only front L/R were used.")
+        inputs += ["-i", p]
+        # Declick before the mono->stereo pan (half the work) and before padding.
+        chains.append(f"[{n}:a:0]aresample={sr},{_declick_filter()},{chan},apad[t{n}]")
+        labels.append(f"[t{n}]")
+    if len(ad_paths) == 1:
+        graph = chains[0] + ";[t0]anull[ad]"
     else:
-        chan = "pan=stereo|c0=FL|c1=FR"
-        warnings.append(f"AD file has {a['channels']} channels; only front L/R were used.")
-    # Declick runs before the mono->stereo pan (half the work) and before padding.
-    run_ffmpeg(["-i", ad_path, "-map", "0:a:0",
-                "-af", f"aresample={sr},{_declick_filter()},{chan},apad",
-                "-t", f"{dur:.6f}", "-c:a", "pcm_f32le", ad_wav], dur, cb)
+        graph = ";".join(chains) + f";{''.join(labels)}amix=inputs={len(ad_paths)}:duration=first:normalize=0[ad]"
+    run_ffmpeg(inputs + ["-filter_complex", graph, "-map", "[ad]",
+                         "-t", f"{dur:.6f}", "-c:a", "pcm_f32le", ad_wav], dur, cb)
     if config.DECLICK_ENABLED:
         log(f"AD declicked (adeclick threshold {config.DECLICK_THRESHOLD})")
 
@@ -332,6 +358,7 @@ def run(job_dir, orig_path, ad_path, out_basename, on_progress, log):
         "final_true_peak": round(final["TP"], 1),
         "final_trim_db": round(gain_db, 2),
         "normalization_type": norm_type,
+        "ad_files": [ad_inputs.track_label(p) for p in ad_paths],
         "ad_original_lufs": round(ad["I"], 1),
         "ad_target_lufs": round(ad_target, 1),
         "ad_gain_db": round(ad_gain_db, 1),
